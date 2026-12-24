@@ -173,11 +173,13 @@ def test_cron_history_chunks_append_migrate_and_rewrite(
     session_path.parent.mkdir(parents=True)
     legacy = {
         "agent": {"memory": {"content": ["m1", "m2"]}},
-        "task_runs": [],
+        "task_runs": [{"run_id": "r1"}],
+        "task_messages": [{"id": "tm1"}],
     }
     merged = {
         "agent": {"memory": {"content": ["m1", "m2", "m3"]}},
-        "task_runs": [],
+        "task_runs": [{"run_id": "r1"}, {"run_id": "r2"}],
+        "task_messages": [{"id": "tm1"}, {"id": "tm2"}],
     }
     first = cron_history_chunks.persist_saved_cron_content(
         session_path,
@@ -185,37 +187,60 @@ def test_cron_history_chunks_append_migrate_and_rewrite(
         merged,
     )
     assert first["agent"]["memory"]["content"] == []
+    assert first["task_runs"] == []
+    assert first["task_messages"] == []
     assert cron_history_chunks.total_content_count(session_path, first) == 3
-    assert cron_history_chunks.hydrate_cron_state(session_path, first)[
-        "agent"
-    ]["memory"]["content"] == ["m1", "m2", "m3"]
+    hydrated = cron_history_chunks.hydrate_cron_state(session_path, first)
+    assert hydrated["agent"]["memory"]["content"] == ["m1", "m2", "m3"]
+    assert hydrated["task_runs"] == [{"run_id": "r1"}, {"run_id": "r2"}]
+    assert hydrated["task_messages"] == [{"id": "tm1"}, {"id": "tm2"}]
 
+    next_state = cron_history_chunks.hydrate_cron_state(session_path, first)
+    next_state["agent"]["memory"]["content"] = ["m1", "m2", "m3", "m4"]
+    next_state["task_runs"] = [
+        {"run_id": "r1"},
+        {"run_id": "r2"},
+        {"run_id": "r3"},
+    ]
+    next_state["task_messages"] = [
+        {"id": "tm1"},
+        {"id": "tm2"},
+        {"id": "tm3"},
+    ]
     second = cron_history_chunks.persist_saved_cron_content(
         session_path,
-        first,
-        {"agent": {"memory": {"content": ["m4"]}}, "task_runs": []},
+        hydrated,
+        next_state,
     )
     assert cron_history_chunks.total_content_count(session_path, second) == 4
-    hydrated = cron_history_chunks.hydrate_cron_state(session_path, second)
-    assert hydrated["agent"]["memory"]["content"] == [
+    hydrated_second = cron_history_chunks.hydrate_cron_state(
+        session_path,
+        second,
+    )
+    assert hydrated_second["agent"]["memory"]["content"] == [
         "m1",
         "m2",
         "m3",
         "m4",
     ]
+    assert len(hydrated_second["task_runs"]) == 3
+    assert len(hydrated_second["task_messages"]) == 3
 
-    hydrated["agent"]["memory"]["content"] = ["m1", "m3"]
+    hydrated_second["agent"]["memory"]["content"] = ["m1", "m3"]
+    hydrated_second["task_runs"] = [{"run_id": "r2"}]
+    hydrated_second["task_messages"] = []
     rewritten = cron_history_chunks.rewrite_cron_chunks(
         session_path,
-        hydrated,
+        hydrated_second,
     )
     assert rewritten["agent"]["memory"]["content"] == []
-    assert (
-        cron_history_chunks.total_content_count(session_path, rewritten) == 2
-    )
-    assert cron_history_chunks.hydrate_cron_state(
+    assert rewritten["task_runs"] == []
+    assert rewritten["task_messages"] == []
+    assert cron_history_chunks.total_content_count(session_path, rewritten) == 2
+    rewritten_hydrated = cron_history_chunks.hydrate_cron_state(
         session_path,
         rewritten,
-    )[
-        "agent"
-    ]["memory"]["content"] == ["m1", "m3"]
+    )
+    assert rewritten_hydrated["agent"]["memory"]["content"] == ["m1", "m3"]
+    assert rewritten_hydrated["task_runs"] == [{"run_id": "r2"}]
+    assert rewritten_hydrated["task_messages"] == []

@@ -7415,6 +7415,15 @@ class AgentRunner(Runner):
         committed = bool(merge_stats.get("should_commit", True))
         if session_execution is not None:
             previous_state = session_execution.state
+            if chunk_path is not None:
+                from ...runtime_workers import run_runtime_state_work
+                from .cron_history_chunks import hydrate_cron_state
+
+                previous_state = await run_runtime_state_work(
+                    hydrate_cron_state,
+                    chunk_path,
+                    previous_state,
+                )
             merged_state = _merge(previous_state)
             committed = bool(merge_stats.get("should_commit", True))
             if committed:
@@ -7430,19 +7439,11 @@ class AgentRunner(Runner):
                     )
                 await session_execution.commit_state(merged_state)
         else:
-            if isinstance(self.session, SafeJSONSession):
-                existing_state = await self.session.get_session_state_dict(
-                    session_id=storage_session_id,
-                    user_id=storage_user_id,
-                    allow_not_exist=True,
-                    hydrate_chunks=False,
-                )
-            else:
-                existing_state = await self.session.get_session_state_dict(
-                    session_id=storage_session_id,
-                    user_id=storage_user_id,
-                    allow_not_exist=True,
-                )
+            existing_state = await self.session.get_session_state_dict(
+                session_id=storage_session_id,
+                user_id=storage_user_id,
+                allow_not_exist=True,
+            )
             merged_state = _merge(existing_state)
             committed = bool(merge_stats.get("should_commit", True))
             if committed:
