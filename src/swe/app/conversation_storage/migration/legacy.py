@@ -209,6 +209,10 @@ def _v2_epochs(chat_dir, chat_id):
         epoch["excluded_tail_bytes"] = size - head["committed_bytes"]
         for field in ("manifest", "evidence", "epochs"):
             epoch[field] = storage.read_object(head[field])
+        epoch["manifest"] = ConversationArchiveStore._expand_manifest(
+            chat_dir,
+            epoch["manifest"],
+        )
         # Validate archived batches for every retained epoch, even if current
         # roots no longer expose them. No malformed row is silently omitted.
         epoch["batches"] = _strict_batches(

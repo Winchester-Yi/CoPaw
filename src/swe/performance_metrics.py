@@ -27,6 +27,11 @@ _COUNTERS = (
     "journal_read_bytes",
     "journal_frames_decoded",
     "ledger_lookup_read_bytes",
+    "async_compaction_background_input_tokens",
+    "async_compaction_background_output_tokens",
+    "async_compaction_candidate_ready",
+    "async_compaction_candidate_installed",
+    "async_compaction_candidate_cross_model",
 )
 _STORAGE_OPERATIONS = (
     "session_commit",

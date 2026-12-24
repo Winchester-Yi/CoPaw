@@ -318,6 +318,25 @@ async def stream_retryable_query_error(
     retry_state.agent_state_snapshot = snapshot_state_before_retry(
         retry_state.agent,
     )
+    execution = getattr(runtime, "session_execution", None)
+    retry_state.agent_state_snapshot_revision = getattr(
+        execution, "revision", None,
+    )
+
+
+def _retry_snapshot_for_execution(retry_state, execution):
+    snapshot = getattr(retry_state, "agent_state_snapshot", None)
+    compaction_revision = getattr(execution, "compaction_revision", None)
+    if isinstance(compaction_revision, int):
+        snapshot_revision = getattr(
+            retry_state, "agent_state_snapshot_revision", None,
+        )
+        if (
+            not isinstance(snapshot_revision, int)
+            or snapshot_revision < compaction_revision
+        ):
+            return None
+    return snapshot
 
 
 async def _rebuild_system_prompt(agent: Any) -> None:
@@ -390,11 +409,14 @@ async def stream_single_query_attempt(
             runtime.skip_history,
             runtime.user_id,
             session_execution=attempt_input.session_execution,
-            retry_state_snapshot=getattr(
-                retry_state,
-                "agent_state_snapshot",
-                None,
+            retry_state_snapshot=_retry_snapshot_for_execution(
+                retry_state, attempt_input.session_execution,
             ),
+        )
+        from .async_compaction import bind_compaction_execution
+
+        await bind_compaction_execution(
+            owner, runtime, attempt_input.session_execution, attempt_input.request,
         )
         discard_admitted_user_anchor(
             runtime.agent,

@@ -68,6 +68,15 @@ export function ContextCompactCard({
       </Form.Item>
 
       <Form.Item
+        label={t("agentConfig.asyncCompactionEnabled")}
+        name={["context_compact", "async_compaction_enabled"]}
+        valuePropName="checked"
+        tooltip={t("agentConfig.asyncCompactionEnabledTooltip")}
+      >
+        <Switch aria-label={t("agentConfig.asyncCompactionEnabled")} />
+      </Form.Item>
+
+      <Form.Item
         label={t("agentConfig.tokenCountEstimateDivisor")}
         name={["context_compact", "token_count_estimate_divisor"]}
         rules={[

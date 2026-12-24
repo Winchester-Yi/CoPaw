@@ -1063,3 +1063,48 @@ def render_checkpoint_projection(
     if delta:
         sections.extend(["", "## Recent Event Delta", delta])
     return "\n".join(sections)
+
+
+_LEGACY_SUMMARY_HEADING = "## 此前同步压缩保留的历史\n\n"
+_LEGACY_SUMMARY_PREFIX = "<!-- swe-legacy-summary-v1:"
+
+
+def inherit_checkpoint_summary(
+    previous: str,
+    projection: str,
+    *,
+    previous_projection: str | None = None,
+    inherit_plain: bool = False,
+) -> str:
+    """Replace a checkpoint projection while keeping separately carried text."""
+    if not previous or previous == previous_projection:
+        return projection
+
+    if previous.startswith(_LEGACY_SUMMARY_PREFIX):
+        marker, separator, body = previous.partition(" -->\n")
+        count = marker.removeprefix(_LEGACY_SUMMARY_PREFIX)
+        carried = previous
+        if (
+            separator
+            and count.isascii()
+            and count.isdecimal()
+            and len(count) <= 9
+        ):
+            size = int(count)
+            if body[size:].startswith("\n\n"):
+                carried = body[:size]
+    elif previous.startswith(_LEGACY_SUMMARY_HEADING):
+        old_suffix = (
+            "\n\n" + previous_projection if previous_projection else None
+        )
+        carried = (
+            previous[: -len(old_suffix)]
+            if old_suffix and previous.endswith(old_suffix)
+            else previous
+        )
+    elif inherit_plain:
+        carried = _LEGACY_SUMMARY_HEADING + previous
+    else:
+        return projection
+
+    return f"{_LEGACY_SUMMARY_PREFIX}{len(carried)} -->\n{carried}\n\n{projection}"

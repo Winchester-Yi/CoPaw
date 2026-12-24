@@ -2948,6 +2948,7 @@ def _build_cron_append_state(
     job_id: str | None = None,
     session_id: str | None = None,
     user_id: str | None = None,
+    existing_content_count: int | None = None,
 ) -> tuple[dict[str, Any], list[Any], list[Any], int, bool]:
     """构建只追加本次 request memory delta 的 cron session state。"""
     existing_memory = existing_state.get("agent", {}).get("memory", {}) or {}
@@ -2985,7 +2986,11 @@ def _build_cron_append_state(
         task_runs,
         current_content,
         _CronTaskRunDetails(
-            memory_start=len(existing_content),
+            memory_start=(
+                existing_content_count
+                if existing_content_count is not None
+                else len(existing_content)
+            ),
             execution_key=execution_key,
             persistence_key=persistence_key,
             job_id=job_id,
@@ -3013,6 +3018,7 @@ class _RetryState:
     prev_session_state_loaded: bool = False
     task_completed: bool = False
     agent_state_snapshot: dict[str, Any] | None = None
+    agent_state_snapshot_revision: int | None = None
 
 
 @dataclass
@@ -7362,8 +7368,25 @@ class AgentRunner(Runner):
         persistence_key = request_context.get("cron_persistence_key")
         cron_job_id = request_context.get("cron_job_id")
         merge_stats: dict[str, Any] = {}
+        from pathlib import Path
+
+        chunk_path = None
+        if session_execution is not None:
+            chunk_path = getattr(session_execution, "storage_path", None)
+        elif isinstance(self.session, SafeJSONSession):
+            chunk_path = Path(
+                self.session._get_save_path(
+                    storage_session_id,
+                    user_id=storage_user_id,
+                ),
+            )
 
         def _merge(existing_state: dict[str, Any]) -> dict[str, Any]:
+            existing_count = None
+            if chunk_path is not None:
+                from .cron_history_chunks import total_content_count
+
+                existing_count = total_content_count(chunk_path, existing_state)
             (
                 merged_state,
                 existing_content,
@@ -7379,6 +7402,7 @@ class AgentRunner(Runner):
                 job_id=cron_job_id,
                 session_id=storage_session_id,
                 user_id=storage_user_id,
+                existing_content_count=existing_count,
             )
             merge_stats["existing_content"] = existing_content
             merge_stats["current_content"] = current_content
@@ -7388,19 +7412,48 @@ class AgentRunner(Runner):
 
         committed = bool(merge_stats.get("should_commit", True))
         if session_execution is not None:
-            merged_state = _merge(session_execution.state)
+            previous_state = session_execution.state
+            merged_state = _merge(previous_state)
             committed = bool(merge_stats.get("should_commit", True))
             if committed:
+                if chunk_path is not None:
+                    from ...runtime_workers import run_runtime_state_work
+                    from .cron_history_chunks import persist_saved_cron_content
+
+                    merged_state = await run_runtime_state_work(
+                        persist_saved_cron_content,
+                        chunk_path,
+                        previous_state,
+                        merged_state,
+                    )
                 await session_execution.commit_state(merged_state)
         else:
-            existing_state = await self.session.get_session_state_dict(
-                session_id=storage_session_id,
-                user_id=storage_user_id,
-                allow_not_exist=True,
-            )
+            if isinstance(self.session, SafeJSONSession):
+                existing_state = await self.session.get_session_state_dict(
+                    session_id=storage_session_id,
+                    user_id=storage_user_id,
+                    allow_not_exist=True,
+                    hydrate_chunks=False,
+                )
+            else:
+                existing_state = await self.session.get_session_state_dict(
+                    session_id=storage_session_id,
+                    user_id=storage_user_id,
+                    allow_not_exist=True,
+                )
             merged_state = _merge(existing_state)
             committed = bool(merge_stats.get("should_commit", True))
             if committed:
+                if chunk_path is not None:
+                    from ...runtime_workers import run_runtime_state_work
+                    from .cron_history_chunks import persist_saved_cron_content
+
+                    merged_state = await run_runtime_state_work(
+                        persist_saved_cron_content,
+                        chunk_path,
+                        existing_state,
+                        merged_state,
+                    )
                 await self.session.save_merged_state(
                     session_id=storage_session_id,
                     user_id=storage_user_id,

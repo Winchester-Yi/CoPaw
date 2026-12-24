@@ -127,3 +127,7 @@ class AsyncSessionFileLock:
 def get_session_lock_path(session_save_path: str) -> Path:
     session_path = Path(session_save_path)
     return session_path.with_name(f".{session_path.name}.lock")
+
+
+def compaction_recovery_pointer(session_path: Path) -> Path:
+    return session_path.with_name(f".{session_path.name}.compaction.json")

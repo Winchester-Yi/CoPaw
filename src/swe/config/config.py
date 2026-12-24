@@ -414,6 +414,11 @@ class ContextCompactConfig(BaseModel):
         description="Whether to enable automatic context compaction",
     )
 
+    async_compaction_enabled: bool = Field(
+        default=False,
+        description="Prewarm one checkpoint candidate for supported Sessions",
+    )
+
     lightweight_governance_ratio: float = Field(
         default=0.65,
         ge=0.30,

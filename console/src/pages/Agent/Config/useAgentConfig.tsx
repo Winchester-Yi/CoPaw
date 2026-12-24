@@ -36,7 +36,14 @@ export function useAgentConfig() {
     try {
       const config = await api.getAgentRunningConfig();
       if (JSON.stringify(getCurrentCronContext()) !== scopeKey) return;
-      const editableConfig = { ...config };
+      const editableConfig = {
+        ...config,
+        context_compact: {
+          ...config.context_compact,
+          async_compaction_enabled:
+            config.context_compact?.async_compaction_enabled ?? false,
+        },
+      };
       delete (editableConfig as Record<string, unknown>).max_input_length;
       delete (editableConfig as Record<string, unknown>).memory_manager_backend;
       form.setFieldsValue(editableConfig);

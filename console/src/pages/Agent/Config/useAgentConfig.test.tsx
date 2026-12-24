@@ -106,6 +106,44 @@ it("忽略旧响应中的记忆后端并从运行配置更新请求中省略该�
   ).not.toHaveProperty("memory_manager_backend");
 });
 
+it("加载并保存后台预热开关，旧配置缺少开关时按关闭处理", async () => {
+  mocks.api.getAgentRunningConfig
+    .mockResolvedValueOnce({
+      context_compact: { context_compact_enabled: true },
+    })
+    .mockResolvedValueOnce({
+      context_compact: {
+        context_compact_enabled: true,
+        async_compaction_enabled: true,
+      },
+    })
+    .mockResolvedValueOnce({
+      context_compact: { context_compact_enabled: true },
+    });
+  mocks.api.updateAgentRunningConfig.mockResolvedValue({});
+  const { result } = renderHook(useAgentConfig);
+  const field = ["context_compact", "async_compaction_enabled"];
+
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  expect(result.current.form.getFieldValue(field)).toBe(false);
+
+  await act(async () => result.current.fetchConfig());
+  expect(result.current.form.getFieldValue(field)).toBe(true);
+  vi.spyOn(result.current.form, "validateFields").mockImplementation(async () =>
+    result.current.form.getFieldsValue(true),
+  );
+  await act(async () => result.current.handleSave());
+  expect(mocks.api.updateAgentRunningConfig).toHaveBeenCalledWith({
+    context_compact: {
+      context_compact_enabled: true,
+      async_compaction_enabled: true,
+    },
+  });
+
+  await act(async () => result.current.fetchConfig());
+  expect(result.current.form.getFieldValue(field)).toBe(false);
+});
+
 it("验证失败时暴露首个错误字段路径供页面打开对应编辑抽屉", async () => {
   const { result } = renderHook(useAgentConfig);
   await waitFor(() => expect(result.current.loading).toBe(false));

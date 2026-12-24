@@ -24,6 +24,7 @@ from agentscope.session import SessionBase
 
 from swe.app.runner.session_lock import (
     AsyncSessionFileLock,
+    compaction_recovery_pointer,
     SessionLockTimeout,
     get_session_lock_path,
 )
@@ -124,7 +125,7 @@ async def _session_write_scope(
     session_save_path: str,
     *,
     timeout_seconds: float | None = None,
-) -> AsyncIterator[None]:
+) -> AsyncIterator[bool]:
     _reject_short_lock_during_execution(session_save_path)
     lock = _get_session_write_lock(session_save_path)
     if timeout_seconds is None:
@@ -137,7 +138,15 @@ async def _session_write_scope(
                 get_session_lock_path(session_save_path),
                 timeout_seconds=timeout_seconds,
             ):
-                yield
+                path = Path(session_save_path)
+                recovered = False
+                if compaction_recovery_pointer(path).exists():
+                    from swe.agents.memory.compaction_install import recover_session
+
+                    recovered = await _await_durable_worker(
+                        run_runtime_state_work(recover_session, path),
+                    )
+                yield recovered
         except SessionLockTimeout as exc:
             raise TimeoutError(str(exc)) from exc
     finally:
@@ -326,6 +335,9 @@ class SessionExecution:
         self._state: dict[str, Any] = {}
         self._revision = 0
         self._schema_version = 1
+        self._compaction_failed = False
+        self.compaction_recovered = False
+        self.compaction_revision: int | None = None
         self._state_dirty = False
         self._entered = False
         self.closed_turn_statuses: dict[str, str] = {}
@@ -361,7 +373,7 @@ class SessionExecution:
             timeout_seconds=self._timeout_seconds,
         )
         try:
-            await self._scope.__aenter__()
+            self.compaction_recovered = await self._scope.__aenter__()
             _, self._state = await run_runtime_state_work(
                 _read_json_state_sync,
                 self._session_save_path,
@@ -370,6 +382,9 @@ class SessionExecution:
             )
             self._schema_version = self._get_schema_version(self._state)
             self._revision = self._get_revision(self._state)
+            self.compaction_revision = (
+                self._revision if self.compaction_recovered else None
+            )
             if self._schema_version == 3:
                 await _await_durable_worker(
                     run_runtime_state_work(
@@ -428,6 +443,53 @@ class SessionExecution:
         """Return the single state snapshot read while acquiring the lock."""
         return self.state
 
+    @property
+    def storage_path(self) -> Path:
+        return Path(self._session_save_path)
+
+    async def install_compaction(self, install, apply_online):
+        """Rebase this transaction after a durable memory-only installation."""
+        self._require_entered()
+
+        async def apply():
+            from swe.agents.memory.compaction_install import CompactionRecoveryError
+
+            try:
+                return await apply_durable()
+            except CompactionRecoveryError:
+                self._compaction_failed = True
+                raise
+            except Exception as exc:
+                self._compaction_failed = True
+                raise CompactionRecoveryError("Session could not adopt a durable compaction") from exc
+
+        async def apply_durable():
+            result = await run_runtime_state_work(install)
+            if result is None:
+                return None
+            _, persisted = await run_runtime_state_work(
+                _read_json_state_sync,
+                self._session_save_path,
+                allow_not_exist=False,
+                allow_empty=False,
+            )
+            working = self._state
+            self._revision = self._get_revision(persisted)
+            adopted = {
+                **working,
+                "revision": self._revision,
+                "agent": {**working["agent"], "memory": persisted["agent"]["memory"]},
+            }
+            if isinstance(persisted.get("turn_states"), dict):
+                adopted["turn_states"] = persisted["turn_states"]
+            self._state = adopted
+            self.compaction_recovered = True
+            self.compaction_revision = self._revision
+            apply_online(result)
+            return result
+
+        return await _await_durable_worker(apply())
+
     async def hydrate_turn(self, turn_id: str) -> dict | None:
         """Restore exactly one cold identity into this request's mutable state."""
         self._require_entered()
@@ -463,6 +525,10 @@ class SessionExecution:
 
     async def _commit_state(self, state: dict[str, Any]) -> dict[str, Any]:
         self._require_entered()
+        if self._compaction_failed or compaction_recovery_pointer(self.storage_path).exists():
+            from swe.agents.memory.compaction_install import CompactionRecoveryError
+
+            raise CompactionRecoveryError("Pending compaction must be recovered before saving")
         if not isinstance(state, dict):
             raise ValueError("state must be a dict")
 
@@ -584,6 +650,29 @@ class SessionExecution:
         return revision if isinstance(revision, int) and revision >= 0 else 0
 
 
+async def recover_archive_compaction(store, chat_id: str) -> None:
+    """Make archive deletion respect an outstanding Session installation."""
+    intent = store.path_for(chat_id) / "async-compaction-v1" / "install-intent.json"
+    try:
+        entry = json.loads(await asyncio.to_thread(intent.read_bytes))
+    except FileNotFoundError:
+        return
+    name = entry["session_file"]
+    if Path(name).name != name or not name.endswith(".json"):
+        raise RuntimeError("Invalid Session path in compaction intent")
+    path = store.path_for_root.parent / "sessions" / name
+    try:
+        async with _session_write_scope(str(path), timeout_seconds=5.0):
+            if intent.exists():
+                raise RuntimeError("Chat compaction recovery has not completed")
+    except TimeoutError as exc:
+        from ..conversation_storage.errors import ConflictError
+
+        raise ConflictError(
+            "Chat is busy. Retry deletion after the current request finishes.",
+        ) from exc
+
+
 def session_filename(session_id: str, user_id: str) -> str:
     safe_sid = sanitize_filename(session_id)
     safe_uid = sanitize_filename(user_id) if user_id else ""
@@ -621,10 +710,36 @@ class SafeJSONSession(SessionBase):
             session_filename(session_id, user_id),
         )
 
-    async def get_turn_state(self, session_id, user_id, state, turn_id):
-        return await run_runtime_state_work(
+    async def get_turn_state(
+        self,
+        session_id,
+        user_id,
+        state,
+        turn_id,
+        *,
+        chat_id: str | None = None,
+    ):
+        turn = await run_runtime_state_work(
             TurnLedger(self._get_save_path(session_id, user_id)).get_turn,
             state,
+            turn_id,
+        )
+        if turn is not None:
+            return turn
+        if state.get("schema_version") == 3:
+            return None
+        from ...agents.memory.turn_state_chunks import (
+            load_archived_turn_state,
+        )
+
+        dialog_root = (
+            Path(self._get_save_path(session_id, user_id)).parent.parent
+            / "dialog"
+        )
+        return await run_runtime_state_work(
+            load_archived_turn_state,
+            dialog_root,
+            chat_id,
             turn_id,
         )
 
@@ -634,6 +749,26 @@ class SafeJSONSession(SessionBase):
             user_id,
         )
         if state.get("schema_version") != 3:
+            from ...agents.memory.turn_state_chunks import (
+                load_archived_turn_states,
+            )
+
+            dialog_root = (
+                Path(self._get_save_path(session_id, user_id)).parent.parent
+                / "dialog"
+            )
+            archived = await run_runtime_state_work(
+                load_archived_turn_states,
+                dialog_root / chat_id,
+            )
+            if archived:
+                state = {
+                    **state,
+                    "turn_states": {
+                        **archived,
+                        **(state.get("turn_states") or {}),
+                    },
+                }
             return turn_summaries(state, chat_id)
         ledger = TurnLedger(self._get_save_path(session_id, user_id))
         archived = await run_runtime_state_work(ledger.build_turn_index, state)
@@ -835,10 +970,18 @@ class SafeJSONSession(SessionBase):
     ) -> None:
         """Load state modules from a JSON file using async I/O."""
         session_save_path = self._get_save_path(session_id, user_id=user_id)
-        exists, states = await self._read_session_state_file(
-            session_save_path,
-            allow_not_exist=allow_not_exist,
-        )
+        if compaction_recovery_pointer(Path(session_save_path)).exists():
+            async with _session_write_scope(session_save_path):
+                exists, states = await run_runtime_state_work(
+                    _read_json_state_sync,
+                    session_save_path,
+                    allow_not_exist=allow_not_exist,
+                )
+        else:
+            exists, states = await self._read_session_state_file(
+                session_save_path,
+                allow_not_exist=allow_not_exist,
+            )
         if exists:
             for name, state_module in state_modules_mapping.items():
                 if name in states:
@@ -896,6 +1039,7 @@ class SafeJSONSession(SessionBase):
         session_id: str,
         user_id: str = "",
         allow_not_exist: bool = True,
+        hydrate_chunks: bool = True,
     ) -> dict:
         """Return the session state dict from the JSON file.
 
@@ -920,6 +1064,14 @@ class SafeJSONSession(SessionBase):
             allow_not_exist=allow_not_exist,
         )
         if exists:
+            if hydrate_chunks:
+                from .cron_history_chunks import hydrate_cron_state
+
+                states = await run_runtime_state_work(
+                    hydrate_cron_state,
+                    session_save_path,
+                    states,
+                )
             logger.info(
                 "Get session state dict from %s successfully.",
                 session_save_path,
@@ -936,6 +1088,7 @@ class SafeJSONSession(SessionBase):
         session_id: str,
         user_id: str = "",
         allow_not_exist: bool = True,
+        hydrate_chunks: bool = True,
     ) -> dict:
         """Read the latest atomically committed session snapshot without waiting.
 
@@ -949,6 +1102,14 @@ class SafeJSONSession(SessionBase):
             session_save_path,
             allow_not_exist=allow_not_exist,
         )
+        if exists and hydrate_chunks:
+            from .cron_history_chunks import hydrate_cron_state
+
+            states = await run_runtime_state_work(
+                hydrate_cron_state,
+                session_save_path,
+                states,
+            )
         return states if exists else {}
 
     async def get_session_skill_snapshot(
@@ -1054,6 +1215,19 @@ class SafeJSONSession(SessionBase):
                         states,
                     ),
                 )
+            from .cron_history_chunks import (
+                hydrate_cron_state,
+                marker,
+                rewrite_cron_chunks,
+            )
+
+            chunked = marker(states) is not None
+            if chunked:
+                states = await run_runtime_state_work(
+                    hydrate_cron_state,
+                    session_save_path,
+                    states,
+                )
             baseline = terminal_fingerprints(states)
             for turn_id in hydrate_turn_ids:
                 turn = await run_runtime_state_work(
@@ -1070,6 +1244,12 @@ class SafeJSONSession(SessionBase):
                 updated_state = states
             if not isinstance(updated_state, dict):
                 raise ValueError("mutator must return a dict or None")
+            if chunked:
+                updated_state = await run_runtime_state_work(
+                    rewrite_cron_chunks,
+                    session_save_path,
+                    updated_state,
+                )
 
             if previous.get("schema_version") == 3:
                 updated_state = _preserve_ledger_metadata(

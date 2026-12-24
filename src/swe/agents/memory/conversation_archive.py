@@ -20,6 +20,7 @@ from dataclasses import dataclass, replace
 from collections import deque
 from contextlib import nullcontext
 from datetime import datetime, timezone
+from time import monotonic, sleep
 from functools import cache
 from pathlib import Path
 from typing import Any, Callable, Collection, Sequence
@@ -49,6 +50,7 @@ from .chat_checkpoint import (
     CompletedTask,
     EvidenceItem,
     PrecompactionCandidate,
+    inherit_checkpoint_summary,
     render_checkpoint_projection,
     validate_checkpoint_record,
     validate_precompaction_candidate,
@@ -161,10 +163,11 @@ class ConversationArchiveBoundary:
     last_message_id: str
     first_timestamp: str | None
     last_timestamp: str | None
+    epoch: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return the JSON representation persisted in the manifest."""
-        return {
+        value = {
             "id": self.id,
             "chat_id": self.chat_id,
             "created_at": self.created_at,
@@ -174,12 +177,21 @@ class ConversationArchiveBoundary:
             "first_timestamp": self.first_timestamp,
             "last_timestamp": self.last_timestamp,
         }
+        if self.epoch is not None:
+            value["epoch"] = self.epoch
+        return value
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "ConversationArchiveBoundary":
         """Parse one manifest entry."""
         if not isinstance(value, dict):
             raise ValueError("boundary must be a JSON object")
+        epoch_value = value.get("epoch")
+        epoch = (
+            None
+            if epoch_value is None
+            else cls._positive_int(epoch_value, "epoch")
+        )
         return cls(
             id=cls._canonical_uuid(value["id"], "id"),
             chat_id=cls._canonical_uuid(value["chat_id"], "chat_id"),
@@ -198,6 +210,7 @@ class ConversationArchiveBoundary:
             ),
             first_timestamp=cls._optional_string(value["first_timestamp"]),
             last_timestamp=cls._optional_string(value["last_timestamp"]),
+            epoch=epoch,
         )
 
     @staticmethod
@@ -579,6 +592,7 @@ class ConversationArchiveStore:
         ):
             raise ValueError("Archive manifest boundaries are invalid")
         seen = set()
+        by_id: dict[str, ConversationArchiveBoundary] = {}
         for value in manifest["boundaries"]:
             try:
                 boundary = ConversationArchiveBoundary.from_dict(value)
@@ -590,11 +604,26 @@ class ConversationArchiveStore:
                 raise ValueError(
                     "Archive manifest Chat or duplicate boundary is invalid",
                 )
+            if boundary.epoch is not None and not 1 <= boundary.epoch <= epoch:
+                raise ValueError(
+                    "Archive manifest boundary epoch is invalid",
+                )
             seen.add(boundary.id)
+            by_id[boundary.id] = boundary
             self._validate_export_batch(
                 chat_dir / f"{boundary.id}.jsonl",
                 boundary,
             )
+            turn_sidecar = chat_dir / f"{boundary.id}.turns.json"
+            if turn_sidecar.exists():
+                try:
+                    from .turn_state_chunks import load_turn_chunk
+
+                    load_turn_chunk(chat_dir, boundary.id)
+                except (OSError, ValueError) as exc:
+                    raise ValueError(
+                        "Archive boundary turn sidecar is invalid",
+                    ) from exc
         if not isinstance(evidence, dict):
             raise ValueError("Checkpoint evidence epochs are invalid")
         for key, value in evidence.items():
@@ -604,6 +633,15 @@ class ConversationArchiveStore:
                 or not 1 <= value <= epoch
             ):
                 raise ValueError("Checkpoint evidence epochs are invalid")
+            boundary = by_id.get(key.partition(":")[0])
+            if (
+                boundary is not None
+                and boundary.epoch is not None
+                and value != boundary.epoch
+            ):
+                raise ValueError(
+                    "Archive boundary epoch conflicts with evidence map",
+                )
         if (
             not isinstance(epochs, dict)
             or epochs.get("current_epoch") != epoch
@@ -773,7 +811,7 @@ class ConversationArchiveStore:
                 self._validate_archive_metadata(
                     storage.chat_dir,
                     canonical,
-                    storage.read_object(head["manifest"]),
+                    self._read_manifest(storage.chat_dir / _MANIFEST_NAME),
                     storage.read_object(head["evidence"]),
                     storage.read_object(head["epochs"]),
                     head["epoch"],
@@ -889,11 +927,12 @@ class ConversationArchiveStore:
             self._validate_archive_metadata(
                 storage.chat_dir,
                 canonical,
-                storage.read_object(head["manifest"]),
+                self._read_manifest(storage.chat_dir / _MANIFEST_NAME),
                 storage.read_object(head["evidence"]),
                 storage.read_object(head["epochs"]),
                 head["epoch"],
             )
+            manifest = self._read_manifest(storage.chat_dir / _MANIFEST_NAME)
             chain = []
             current = head
             while current is not None:
@@ -915,11 +954,15 @@ class ConversationArchiveStore:
                 ("evidence", _CHECKPOINT_EVIDENCE_EPOCHS_NAME),
                 ("epochs", _CHECKPOINT_EPOCHS_NAME),
             ):
+                value = (
+                    manifest
+                    if key == "manifest"
+                    else storage.read_object(head[key])
+                )
                 atomic_bytes(
                     destination / name,
-                    canonical_bytes(storage.read_object(head[key])),
+                    canonical_bytes(value),
                 )
-            manifest = storage.read_object(head["manifest"])
             for item in manifest["boundaries"]:
                 boundary = ConversationArchiveBoundary.from_dict(item)
                 source = storage.chat_dir / f"{boundary.id}.jsonl"
@@ -976,6 +1019,7 @@ class ConversationArchiveStore:
         messages: Sequence[Msg],
         *,
         checkpoint: CheckpointRecord | None = None,
+        boundary_id: str | None = None,
     ) -> ConversationArchiveBoundary:
         """Archive under an already-held Chat lock.
 
@@ -985,9 +1029,15 @@ class ConversationArchiveStore:
         if self._tombstone_path(canonical_chat_id).exists():
             raise ValueError("Conversation archive has been deleted")
         chat_dir = self.path_for(canonical_chat_id)
+        if boundary_id is None and (
+            chat_dir / "async-compaction-v1" / "install-intent.json"
+        ).exists():
+            from .compaction_install import CompactionRecoveryError
+
+            raise CompactionRecoveryError("Recover Session compaction before archiving")
         chat_dir.mkdir(parents=True, exist_ok=True)
         boundary = ConversationArchiveBoundary(
-            id=str(uuid.uuid4()),
+            id=boundary_id or str(uuid.uuid4()),
             chat_id=canonical_chat_id,
             created_at=datetime.now(timezone.utc).isoformat(),
             archived_message_count=len(messages),
@@ -1000,18 +1050,12 @@ class ConversationArchiveStore:
         self._write_batch(chat_dir / f"{boundary.id}.jsonl", messages)
         if v2.exists:
             head = v2.head()
-            manifest = v2.read_object(head["manifest"])
-            manifest["boundaries"].append(boundary.to_dict())
-            evidence = v2.read_object(head["evidence"])
-            evidence.update(
-                {
-                    self._evidence_epoch_key(
-                        boundary.id,
-                        index,
-                        message.id,
-                    ): head["epoch"]
-                    for index, message in enumerate(messages)
-                },
+            boundary = replace(boundary, epoch=head["epoch"])
+            manifest = self._append_manifest_boundary(
+                chat_dir,
+                v2,
+                head,
+                boundary.to_dict(),
             )
             v2.publish(
                 record=(
@@ -1020,7 +1064,6 @@ class ConversationArchiveStore:
                     else None
                 ),
                 manifest=manifest,
-                evidence=evidence,
             )
             return boundary
         self._write_evidence_epochs(
@@ -1221,6 +1264,11 @@ class ConversationArchiveStore:
         canonical_chat_id: str,
         record: CheckpointRecord,
     ) -> None:
+        intent_dir = self.path_for(canonical_chat_id) / "async-compaction-v1"
+        if (intent_dir / "install-intent.json").exists():
+            from .compaction_install import CompactionRecoveryError
+
+            raise CompactionRecoveryError("Recover Session compaction before writing checkpoint")
         span = _checkpoint_span(canonical_chat_id, "save")
         with span or nullcontext():
             self._write_checkpoint_locked(canonical_chat_id, record)
@@ -1472,6 +1520,10 @@ class ConversationArchiveStore:
         canonical_chat_id = self._validate_chat_id(chat_id)
         with self._chat_lock(canonical_chat_id):
             chat_dir = self.path_for(canonical_chat_id)
+            if (chat_dir / "async-compaction-v1" / "install-intent.json").exists():
+                from .compaction_install import CompactionRecoveryError
+
+                raise CompactionRecoveryError("Recover Session compaction before resetting epoch")
             v2 = self._storage_for_write(canonical_chat_id)
             prior_epoch = self._read_current_epoch(chat_dir)
             prior_record = self._read_checkpoint_locked(
@@ -1595,7 +1647,6 @@ class ConversationArchiveStore:
             chat_dir = self.path_for(canonical_chat_id)
             manifest = self._read_manifest(chat_dir / _MANIFEST_NAME)
             evidence_epochs_path = self._evidence_epochs_path(chat_dir)
-            evidence_epochs = self._read_evidence_epochs(chat_dir)
             is_legacy_epoch_one = (
                 not evidence_epochs_path.exists() and state.current_epoch == 1
             )
@@ -1604,7 +1655,7 @@ class ConversationArchiveStore:
                 manifest,
                 canonical_chat_id,
                 epoch,
-                evidence_epochs,
+                None,
                 is_legacy_epoch_one,
                 recovery_query,
                 limit,
@@ -1635,7 +1686,7 @@ class ConversationArchiveStore:
         manifest: dict[str, Any],
         chat_id: str,
         epoch: int,
-        evidence_epochs: dict[str, int],
+        evidence_epochs: dict[str, int] | None,
         is_legacy_epoch_one: bool,
         recovery_query: _EvidenceRecoveryQuery,
         limit: int,
@@ -1643,6 +1694,8 @@ class ConversationArchiveStore:
         """Scan visible batches and return matching bounded evidence."""
         recovered: list[Msg] = []
         for boundary in self._visible_boundaries(manifest, chat_id):
+            if evidence_epochs is None and boundary.epoch is None:
+                evidence_epochs = self._read_evidence_epochs(chat_dir)
             messages = self._read_batch(chat_dir / f"{boundary.id}.jsonl")
             for message_index, message in enumerate(messages):
                 if message is None:
@@ -1653,6 +1706,7 @@ class ConversationArchiveStore:
                     message,
                     evidence_epochs,
                     is_legacy_epoch_one,
+                    boundary_epoch=boundary.epoch,
                 )
                 if evidence_epoch != epoch:
                     continue
@@ -1674,11 +1728,15 @@ class ConversationArchiveStore:
         boundary_id: str,
         message_index: int,
         message: Msg,
-        evidence_epochs: dict[str, int],
+        evidence_epochs: dict[str, int] | None,
         is_legacy_epoch_one: bool,
+        *,
+        boundary_epoch: int | None = None,
     ) -> int | None:
         """Resolve persisted epoch metadata with the legacy epoch-one fallback."""
-        evidence_epoch = evidence_epochs.get(
+        if boundary_epoch is not None:
+            return boundary_epoch
+        evidence_epoch = (evidence_epochs or {}).get(
             self._evidence_epoch_key(boundary_id, message_index, message.id),
         )
         if evidence_epoch is None and is_legacy_epoch_one:
@@ -1987,14 +2045,33 @@ class ConversationArchiveStore:
                 next_cursor=next_cursor,
             )
 
+    def needs_compaction_delete_lock(self, chat_id: str) -> bool:
+        directory = self.path_for(chat_id) / "async-compaction-v1"
+        return (directory / "install-intent.json").is_file() or next(
+            (directory / "candidates").glob("*.json"), None,
+        ) is not None
+
     async def delete_chat(self, chat_id: str) -> None:
         """Delete only the validated chat's archive directory."""
-        await _durable_thread(self._delete_chat, chat_id)
+        from ...app.conversation_storage.errors import ConflictError
+        from ...app.runner.session import recover_archive_compaction
+
+        await recover_archive_compaction(self, chat_id)
+        try:
+            await _durable_thread(self._delete_chat, chat_id)
+        except ConflictError:
+            # Installation may have started after the initial recovery check.
+            await recover_archive_compaction(self, chat_id)
+            await _durable_thread(self._delete_chat, chat_id)
 
     def _delete_chat(self, chat_id: str) -> None:
         canonical_chat_id = self._validate_chat_id(chat_id)
         chat_dir = self.path_for(canonical_chat_id)
         with self._chat_lock(canonical_chat_id):
+            if (chat_dir / "async-compaction-v1" / "install-intent.json").exists():
+                from ...app.conversation_storage.errors import ConflictError
+
+                raise ConflictError("Recover Session compaction before deleting Chat")
             self._atomic_write(self._tombstone_path(canonical_chat_id), "")
             if chat_dir.exists():
                 shutil.rmtree(chat_dir)
@@ -2322,11 +2399,16 @@ class ConversationArchiveStore:
             raise ValueError("limit must be a positive integer")
         return min(limit, _MAX_PAGE_SIZE)
 
-    @staticmethod
-    def _read_manifest(path: Path) -> dict[str, list[dict[str, Any]]]:
+    _MAX_INDEX_ENTRIES = 128
+
+    @classmethod
+    def _read_manifest(cls, path: Path) -> dict[str, list[dict[str, Any]]]:
         v2 = CheckpointStorageV2(path.parent)
         if v2.exists:
-            return v2.read_object(v2.head()["manifest"])
+            return cls._expand_manifest(
+                path.parent,
+                v2.read_object(v2.head()["manifest"]),
+            )
         if not path.exists():
             return {"boundaries": []}
         with path.open("r", encoding="utf-8") as file_handle:
@@ -2339,6 +2421,151 @@ class ConversationArchiveStore:
                 "Conversation archive manifest has invalid boundaries",
             )
         return {"boundaries": boundaries}
+
+    @classmethod
+    def _expand_manifest(
+        cls,
+        chat_dir: Path,
+        value: Any,
+    ) -> dict[str, list[dict[str, Any]]]:
+        if not isinstance(value, dict):
+            raise ValueError("Archive manifest is invalid")
+        if "boundaries" in value:
+            boundaries = value["boundaries"]
+            if not isinstance(boundaries, list):
+                raise ValueError(
+                    "Conversation archive manifest has invalid boundaries",
+                )
+            return {"boundaries": boundaries}
+        if value.get("version") != 2:
+            raise ValueError("Archive manifest is invalid")
+        active = value.get("active")
+        if not isinstance(active, list):
+            raise ValueError("Archive manifest is invalid")
+        boundaries = list(active)
+        sealed = value.get("sealed")
+        while sealed is not None:
+            entry = cls._load_index_segment(chat_dir, sealed)
+            entries = entry.get("entries")
+            if not isinstance(entries, list):
+                raise ValueError("Archive manifest segment is invalid")
+            boundaries = list(entries) + boundaries
+            sealed = entry.get("prev")
+        count = value.get("count")
+        if type(count) is not int or count != len(boundaries):
+            raise ValueError("Archive manifest count is invalid")
+        return {"boundaries": boundaries}
+
+    @staticmethod
+    def _load_index_segment(
+        chat_dir: Path,
+        reference: Any,
+    ) -> dict[str, Any]:
+        try:
+            relative = Path(reference["path"])
+            if (
+                relative.is_absolute()
+                or ".." in relative.parts
+                or not relative.parts
+                or relative.parts[0] != "chunk-index-v1"
+                or len(relative.parts) != 2
+            ):
+                raise ValueError("unsafe archive index path")
+            payload = (chat_dir / relative).read_bytes()
+            if (
+                len(payload) != reference["bytes"]
+                or hashlib.sha256(payload).hexdigest() != reference["sha256"]
+            ):
+                raise ValueError("archive index hash mismatch")
+            value = json.loads(payload)
+        except (OSError, IndexError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError("Archive manifest segment is invalid") from exc
+        if (
+            not isinstance(value, dict)
+            or value.get("version") != 1
+            or not isinstance(value.get("entries"), list)
+            or not isinstance(reference.get("count"), int)
+            or reference["count"] != len(value["entries"])
+        ):
+            raise ValueError("Archive manifest segment is invalid")
+        return value
+
+    @classmethod
+    def _write_index_segment(
+        cls,
+        chat_dir: Path,
+        entries: list[dict[str, Any]],
+        previous: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        directory = chat_dir / "chunk-index-v1"
+        directory.mkdir(parents=True, exist_ok=True)
+        payload = canonical_bytes(
+            {
+                "version": 1,
+                "entries": entries,
+                "prev": previous,
+            },
+        )
+        path = directory / f"{uuid.uuid4().hex}.json"
+        atomic_bytes(path, payload)
+        return {
+            "path": str(path.relative_to(chat_dir)),
+            "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "count": len(entries),
+        }
+
+    @classmethod
+    def _append_manifest_boundary(
+        cls,
+        chat_dir: Path,
+        storage: CheckpointStorageV2,
+        head: dict[str, Any],
+        boundary: dict[str, Any],
+    ) -> dict[str, Any]:
+        raw = storage.read_object(head["manifest"])
+        if "boundaries" in raw:
+            old = raw.get("boundaries")
+            if not isinstance(old, list):
+                raise ValueError(
+                    "Conversation archive manifest has invalid boundaries",
+                )
+            sealed = (
+                cls._write_index_segment(chat_dir, old, None)
+                if old
+                else None
+            )
+            header = {
+                "version": 2,
+                "count": len(old),
+                "active": [],
+                "sealed": sealed,
+            }
+        else:
+            header = dict(raw)
+        active = list(header.get("active") or [])
+        count = int(header.get("count") or 0) + 1
+        active.append(boundary)
+        if len(active) >= cls._MAX_INDEX_ENTRIES:
+            sealed = cls._write_index_segment(
+                chat_dir,
+                active,
+                header.get("sealed"),
+            )
+            header = {
+                "version": 2,
+                "count": count,
+                "active": [],
+                "sealed": sealed,
+            }
+        else:
+            header = {
+                "version": 2,
+                "count": count,
+                "active": active,
+                "sealed": header.get("sealed"),
+            }
+        return header
 
     @staticmethod
     def _visible_boundaries(
@@ -2593,12 +2820,30 @@ class ConversationArchiveStore:
         finally:
             os.close(descriptor)
 
+    @property
+    def path_for_root(self) -> Path:
+        return self._dialog_root
+
+    def chat_lock_path(self, canonical_chat_id: str) -> Path:
+        return self._dialog_root / ".locks" / f"{canonical_chat_id}.lock"
+
     @contextlib.contextmanager
-    def _chat_lock(self, canonical_chat_id: str):
-        lock_path = self._dialog_root / ".locks" / f"{canonical_chat_id}.lock"
+    def _chat_lock(self, canonical_chat_id: str, *, timeout: float | None = None):
+        lock_path = self.chat_lock_path(canonical_chat_id)
         lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with lock_path.open("a+", encoding="utf-8") as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            if timeout is None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            else:
+                deadline = monotonic() + timeout
+                while True:
+                    try:
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if monotonic() >= deadline:
+                            raise TimeoutError("Chat compaction lock is busy") from None
+                        sleep(min(0.01, max(0.0, deadline - monotonic())))
             try:
                 yield
             finally:
@@ -2860,6 +3105,8 @@ def attach_conversation_archive(
 
     async def install_checkpoint_projection(
         record: CheckpointRecord | None = None,
+        *,
+        previous_projection: str | None = None,
     ) -> CheckpointRecord:
         """Expose a bounded Markdown projection, never checkpoint JSON."""
         if record is not None:
@@ -2889,7 +3136,9 @@ def attach_conversation_archive(
             span.start()
 
         with span or nullcontext():
-            active = await restore_checkpoint_projection(head)
+            active = await restore_checkpoint_projection(
+                head, previous_projection=previous_projection,
+            )
             if span is not None:
                 span.end(
                     status="succeeded",
@@ -2899,6 +3148,8 @@ def attach_conversation_archive(
 
     async def restore_checkpoint_projection(
         head: dict[str, Any],
+        *,
+        previous_projection: str | None,
     ) -> CheckpointRecord:
         active = await archive_store.read_checkpoint_record(
             canonical_chat_id,
@@ -2918,9 +3169,10 @@ def attach_conversation_archive(
             )
 
         events = await _durable_thread(recent)
-        memory._compressed_summary = render_checkpoint_projection(
-            active,
-            events,
+        memory._compressed_summary = inherit_checkpoint_summary(
+            getattr(memory, "_compressed_summary", "") or "",
+            render_checkpoint_projection(active, events),
+            previous_projection=previous_projection,
         )
         return active
 
@@ -2973,7 +3225,9 @@ def attach_conversation_archive(
             ),
         )
         await archive_store.write_active_checkpoint(canonical_chat_id, record)
-        return await install_checkpoint_projection()
+        return await install_checkpoint_projection(
+            previous_projection=render_checkpoint_projection(active),
+        )
 
     async def recover_evidence(
         *,

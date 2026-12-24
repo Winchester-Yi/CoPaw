@@ -19,6 +19,10 @@ from swe.constant import MEMORY_COMPACT_KEEP_RECENT
 
 from ...app.source_system_config import resolve_tool_result_compact_config
 from ...observability.instrumentation import Observability
+from ..memory.compaction_errors import (
+    CompactionContextOverflow,
+    CompactionRecoveryError,
+)
 from ..utils import (
     check_valid_messages,
     get_swe_token_counter,
@@ -72,6 +76,30 @@ def decide_context_budget(
             watermark,
         )
     return ContextBudgetDecision(projected_tokens, ratio, "normal", None)
+
+
+class _BudgetCheckedSummaryModel:
+    """Check the formatted legacy summary request before it reaches the provider."""
+
+    def __init__(self, model, counter, input_limit):
+        self._model = model
+        self._counter = counter
+        self.max_input_length = input_limit
+
+    def __getattr__(self, name):
+        return getattr(self._model, name)
+
+    async def __call__(self, messages, *args, **kwargs):
+        tokens = await self._counter.count(messages=messages)
+        if kwargs.get("tools"):
+            tokens += await self._counter.count(
+                messages=[], tools=kwargs["tools"],
+            )
+        if tokens >= self.max_input_length:
+            raise CompactionContextOverflow(
+                "Summary input exceeds the selected model's input window",
+            )
+        return await self._model(messages, *args, **kwargs)
 
 
 class MemoryCompactionHook:
@@ -490,10 +518,20 @@ class MemoryCompactionHook:
         if not running_config.context_compact.context_compact_enabled:
             return ""
 
+        model = agent.model
+        if (
+            getattr(agent, "_async_compaction_binding", None)
+            and running_config.context_compact.async_compaction_enabled
+        ):
+            model = _BudgetCheckedSummaryModel(
+                model,
+                get_swe_token_counter(agent._agent_config),
+                running_config.max_input_length,
+            )
         compact_content = await self.memory_manager.compact_memory(
             messages=messages_to_compact,
             previous_summary=agent.memory.get_compressed_summary(),
-            _bound_chat_model=agent.model,
+            _bound_chat_model=model,
             _bound_formatter=agent.formatter,
         )
         if not compact_content:
@@ -527,6 +565,121 @@ class MemoryCompactionHook:
         logger.info("Marked %s messages as compacted", updated_count)
         await memory.update_compressed_summary(compact_content)
         return boundary
+
+    async def _run_async_compaction(
+        self, agent, running_config, counter, messages, binding,
+    ) -> None:
+        service, execution, store = binding
+        memory = agent.memory
+        chat_id = memory._chat_checkpoint_chat_id
+        schemas = agent.toolkit.get_json_schemas()
+        fixed = await counter.count(messages=[], text=agent.sys_prompt or "")
+        if schemas:
+            fixed += await counter.count(messages=[], tools=schemas)
+
+        async def measure(online, summary):
+            original = memory.get_compressed_summary() or ""
+            full = await memory.get_memory(prepend_summary=True)
+            live = await memory.get_memory(prepend_summary=False)
+            prefix = [msg.to_dict() for msg in full[:max(len(full) - len(live), 0)]]
+            if summary != original:
+                if original:
+                    if (
+                        not prefix or not isinstance(prefix[-1]["content"], str)
+                        or original not in prefix[-1]["content"]
+                    ):
+                        return running_config.max_input_length
+                    prefix[-1]["content"] = prefix[-1]["content"].replace(
+                        original, summary, 1,
+                    )
+                elif summary:
+                    prefix.append(Msg(
+                        "user", f"# Summary of previous conversation\n\n{summary}",
+                        "user",
+                    ).to_dict())
+            return fixed + await counter.count(
+                messages=[*prefix, *(msg.to_dict() for msg in online)],
+            )
+
+        async def remeasure():
+            return await measure(
+                await memory.get_memory(prepend_summary=False),
+                memory.get_compressed_summary() or "",
+            )
+
+        projected = await measure(messages, memory.get_compressed_summary() or "")
+        decision = decide_context_budget(
+            projected, running_config.max_input_length, running_config.context_compact,
+        )
+        if decision.stage == "normal":
+            return
+        summary_tokens = await counter.count(
+            messages=[], text=memory.get_compressed_summary() or "",
+        )
+        left = max(
+            running_config.memory_compact_threshold - fixed - summary_tokens,
+            running_config.memory_compact_reserve + 1,
+        )
+        prefix = await self._get_messages_to_compact(
+            messages, running_config, counter, left,
+        )
+        if not prefix:
+            prefix = messages[:max(len(messages) - MEMORY_COMPACT_KEEP_RECENT, 0)]
+        while prefix and not check_valid_messages(prefix):
+            prefix = prefix[:-1]
+
+        if decision.stage == "emergency":
+            finished = await self._install_checkpoint_stage(
+                agent, running_config, prefix, chat_id, decision, remeasure,
+            )
+            if finished:
+                return
+        else:
+            try:
+                if decision.stage == "governance":
+                    await service.prewarm(agent, execution, store, chat_id, prefix, counter)
+                    return
+                installed = await service.install_ready(
+                    agent, execution, store, chat_id, len(prefix), messages,
+                    measure, projected, running_config.max_input_length,
+                )
+            except CompactionRecoveryError:
+                raise
+            except Exception as exc:
+                logger.info(
+                    "Async compaction unavailable: chat=%s reason=%s",
+                    chat_id, type(exc).__name__,
+                )
+                if decision.stage == "governance":
+                    return
+                installed = False
+            if installed:
+                projected = await remeasure()
+                if self._below_fallback_threshold(running_config, projected):
+                    return
+                summary_tokens = await counter.count(
+                    messages=[], text=memory.get_compressed_summary() or "",
+                )
+                left = max(
+                    running_config.memory_compact_threshold - fixed - summary_tokens,
+                    running_config.memory_compact_reserve + 1,
+                )
+
+        try:
+            await self._run_legacy_compaction(
+                agent, memory, running_config, counter, left, projected,
+            )
+        except CompactionRecoveryError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Synchronous compaction failed: chat=%s reason=%s",
+                chat_id, type(exc).__name__,
+            )
+        if await remeasure() >= running_config.max_input_length:
+            raise CompactionContextOverflow(
+                "Conversation context still exceeds the selected model's input window",
+            )
 
     async def __call__(
         self,
@@ -566,6 +719,16 @@ class MemoryCompactionHook:
                 )
             token_counter = get_swe_token_counter(agent_config)
             memory = agent.memory
+
+            binding = getattr(agent, "_async_compaction_binding", None)
+            if binding and running_config.context_compact.async_compaction_enabled:
+                messages = await memory.get_memory(prepend_summary=False)
+                await self._compact_tool_results_if_enabled(messages, running_config)
+                if running_config.context_compact.context_compact_enabled:
+                    await self._run_async_compaction(
+                        agent, running_config, token_counter, messages, binding,
+                    )
+                return None
 
             left_compact_threshold = await self._get_left_compact_threshold(
                 agent,
@@ -640,6 +803,9 @@ class MemoryCompactionHook:
             )
 
         except Exception as e:
+            if getattr(agent, "_async_compaction_binding", None):
+                if isinstance(e, (CompactionContextOverflow, CompactionRecoveryError)):
+                    raise
             logger.exception(
                 "Failed to compact memory in pre_reasoning hook: %s",
                 e,
@@ -700,6 +866,12 @@ class MemoryCompactionHook:
                 messages_to_compact,
                 compact_content,
             )
+            if boundary is not None:
+                await self._archive_turn_states(
+                    agent,
+                    boundary,
+                    messages_to_compact,
+                )
             if span is not None:
                 span.end(
                     status="succeeded",
@@ -713,3 +885,57 @@ class MemoryCompactionHook:
                     "conversation_compaction_boundary": boundary.to_dict(),
                 },
             )
+
+    @staticmethod
+    async def _archive_turn_states(agent, boundary, messages) -> None:
+        """Move archived schema-v2 turn states into this boundary's sidecar."""
+        if getattr(boundary, "epoch", None) is None:
+            return
+        execution = getattr(
+            agent,
+            "_compaction_session_execution",
+            None,
+        )
+        if execution is None or getattr(
+            execution,
+            "schema_version",
+            None,
+        ) != 2:
+            return
+        state = getattr(execution, "state", None)
+        if not isinstance(state, dict):
+            return
+        turn_states = state.get("turn_states")
+        if not isinstance(turn_states, dict):
+            return
+        memory = getattr(agent, "memory", None)
+        store = getattr(memory, "chat_checkpoint_store", None)
+        chat_id = getattr(memory, "_chat_checkpoint_chat_id", None)
+        if store is None or not isinstance(chat_id, str) or not chat_id:
+            return
+        from ..memory.turn_state_chunks import (
+            archiveable_turn_ids,
+            write_turn_chunk,
+        )
+
+        turn_ids = archiveable_turn_ids(
+            turn_states,
+            {
+                getattr(message, "id", None)
+                for message in messages
+                if getattr(message, "id", None)
+            },
+        )
+        if not turn_ids:
+            return
+        moved = {turn_id: turn_states[turn_id] for turn_id in turn_ids}
+        await asyncio.to_thread(
+            write_turn_chunk,
+            store.path_for(chat_id),
+            chat_id,
+            boundary.id,
+            moved,
+        )
+        for turn_id in turn_ids:
+            turn_states.pop(turn_id, None)
+        execution.mark_state_dirty()
