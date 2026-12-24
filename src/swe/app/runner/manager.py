@@ -551,24 +551,32 @@ class ChatManager:
             if isinstance(self._archive_store, ConversationArchiveStore):
                 from .session import _session_write_scope, session_filename
 
-                sessions = self._archive_store.path_for_root.parent / "sessions"
+                sessions = (
+                    self._archive_store.path_for_root.parent / "sessions"
+                )
                 if sessions.is_dir():
                     chats = [
                         await self._repo.get_chat(chat_id)
                         for chat_id in dict.fromkeys(chat_ids)
                         if _is_valid_chat_id(chat_id)
-                        and self._archive_store.needs_compaction_delete_lock(chat_id)
+                        and self._archive_store.needs_compaction_delete_lock(
+                            chat_id
+                        )
                     ]
                     if expected_chats is not None:
                         from ..conversation_storage.errors import ConflictError
 
                         if any(
-                            chat is not None and expected_chats.get(chat.id) != chat
+                            chat is not None
+                            and expected_chats.get(chat.id) != chat
                             for chat in chats
                         ):
-                            raise ConflictError("Chat changed since authorization")
+                            raise ConflictError(
+                                "Chat changed since authorization"
+                            )
                     paths = {
-                        sessions / session_filename(chat.session_id, chat.user_id)
+                        sessions
+                        / session_filename(chat.session_id, chat.user_id)
                         for chat in chats
                         if chat is not None
                     }
@@ -579,17 +587,21 @@ class ChatManager:
                             try:
                                 await locks.enter_async_context(
                                     _session_write_scope(
-                                        str(path), timeout_seconds=5.0,
+                                        str(path),
+                                        timeout_seconds=5.0,
                                     ),
                                 )
                             except TimeoutError as exc:
-                                from ..conversation_storage.errors import ConflictError
+                                from ..conversation_storage.errors import (
+                                    ConflictError,
+                                )
 
                                 raise ConflictError(
                                     "Chat is busy. Retry deletion after the current request finishes.",
                                 ) from exc
             return await self._delete_chats_locked(
-                chat_ids, expected_chats=expected_chats,
+                chat_ids,
+                expected_chats=expected_chats,
             )
 
     async def _delete_chats_locked(self, chat_ids, *, expected_chats):

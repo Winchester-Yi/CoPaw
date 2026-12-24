@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """Boundary-scoped storage for archived schema-v2 turn states.
 
 A turn state is moved out of the Session root JSON only after its anchor user
@@ -61,9 +62,7 @@ def archiveable_turn_ids(
         if not isinstance(status, str) or status in TERMINAL_NON_STATES:
             continue
         message = turn.get("message")
-        message_id = (
-            message.get("id") if isinstance(message, dict) else None
-        )
+        message_id = message.get("id") if isinstance(message, dict) else None
         if message_id not in archived_message_ids:
             continue
         result.append(turn_id)

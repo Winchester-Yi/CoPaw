@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """Errors that must stop the current turn rather than trigger a replay."""
 
 

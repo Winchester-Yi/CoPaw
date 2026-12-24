@@ -320,7 +320,9 @@ async def stream_retryable_query_error(
     )
     execution = getattr(runtime, "session_execution", None)
     retry_state.agent_state_snapshot_revision = getattr(
-        execution, "revision", None,
+        execution,
+        "revision",
+        None,
     )
 
 
@@ -329,7 +331,9 @@ def _retry_snapshot_for_execution(retry_state, execution):
     compaction_revision = getattr(execution, "compaction_revision", None)
     if isinstance(compaction_revision, int):
         snapshot_revision = getattr(
-            retry_state, "agent_state_snapshot_revision", None,
+            retry_state,
+            "agent_state_snapshot_revision",
+            None,
         )
         if (
             not isinstance(snapshot_revision, int)
@@ -410,13 +414,17 @@ async def stream_single_query_attempt(
             runtime.user_id,
             session_execution=attempt_input.session_execution,
             retry_state_snapshot=_retry_snapshot_for_execution(
-                retry_state, attempt_input.session_execution,
+                retry_state,
+                attempt_input.session_execution,
             ),
         )
         from .async_compaction import bind_compaction_execution
 
         await bind_compaction_execution(
-            owner, runtime, attempt_input.session_execution, attempt_input.request,
+            owner,
+            runtime,
+            attempt_input.session_execution,
+            attempt_input.request,
         )
         discard_admitted_user_anchor(
             runtime.agent,
@@ -916,7 +924,9 @@ async def _save_and_close_session_execution(
             from .chat_index import index_committed
 
             index_committed(
-                owner, session_execution, getattr(cleanup_runtime, "chat", None),
+                owner,
+                session_execution,
+                getattr(cleanup_runtime, "chat", None),
             )
         if committed:
             (

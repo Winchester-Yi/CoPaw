@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """Exercise the compaction job CAS against an explicitly provisioned MySQL DB."""
 
 import json
@@ -17,7 +18,7 @@ async def test_compaction_job_claim_publish_and_fencing_mysql():
     raw = os.environ.get("SWE_COMPACTION_TEST_MYSQL_JSON")
     if not raw:
         pytest.skip(
-            "set SWE_COMPACTION_TEST_MYSQL_JSON for a disposable MySQL schema"
+            "set SWE_COMPACTION_TEST_MYSQL_JSON for a disposable MySQL schema",
         )
 
     config = DatabaseConfig(**json.loads(raw))
@@ -49,23 +50,38 @@ async def test_compaction_job_claim_publish_and_fencing_mysql():
         )
         assert not await jobs.renew(scope, first_job, owner)
         assert not await jobs.publish(
-            scope, first_job, owner, str(uuid4()), (10, 2)
+            scope,
+            first_job,
+            owner,
+            str(uuid4()),
+            (10, 2),
         )
         assert (
             await jobs.claim(scope, base, "provider/B", second_owner) is None
         )
 
         second_job = await jobs.claim(
-            scope, next_base, "provider/B", second_owner
+            scope,
+            next_base,
+            "provider/B",
+            second_owner,
         )
         assert second_job and second_job != first_job
         assert not await jobs.publish(
-            scope, first_job, owner, str(uuid4()), (10, 2)
+            scope,
+            first_job,
+            owner,
+            str(uuid4()),
+            (10, 2),
         )
         assert await jobs.renew(scope, second_job, second_owner)
         candidate_id = str(uuid4())
         assert await jobs.publish(
-            scope, second_job, second_owner, candidate_id, (11, 3)
+            scope,
+            second_job,
+            second_owner,
+            candidate_id,
+            (11, 3),
         )
         row = await jobs.ready(scope)
         assert row["job_id"] == second_job

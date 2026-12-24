@@ -141,7 +141,9 @@ async def _session_write_scope(
                 path = Path(session_save_path)
                 recovered = False
                 if compaction_recovery_pointer(path).exists():
-                    from swe.agents.memory.compaction_install import recover_session
+                    from swe.agents.memory.compaction_install import (
+                        recover_session,
+                    )
 
                     recovered = await _await_durable_worker(
                         run_runtime_state_work(recover_session, path),
@@ -452,7 +454,9 @@ class SessionExecution:
         self._require_entered()
 
         async def apply():
-            from swe.agents.memory.compaction_install import CompactionRecoveryError
+            from swe.agents.memory.compaction_install import (
+                CompactionRecoveryError,
+            )
 
             try:
                 return await apply_durable()
@@ -461,7 +465,9 @@ class SessionExecution:
                 raise
             except Exception as exc:
                 self._compaction_failed = True
-                raise CompactionRecoveryError("Session could not adopt a durable compaction") from exc
+                raise CompactionRecoveryError(
+                    "Session could not adopt a durable compaction"
+                ) from exc
 
         async def apply_durable():
             result = await run_runtime_state_work(install)
@@ -478,7 +484,10 @@ class SessionExecution:
             adopted = {
                 **working,
                 "revision": self._revision,
-                "agent": {**working["agent"], "memory": persisted["agent"]["memory"]},
+                "agent": {
+                    **working["agent"],
+                    "memory": persisted["agent"]["memory"],
+                },
             }
             if isinstance(persisted.get("turn_states"), dict):
                 adopted["turn_states"] = persisted["turn_states"]
@@ -525,10 +534,17 @@ class SessionExecution:
 
     async def _commit_state(self, state: dict[str, Any]) -> dict[str, Any]:
         self._require_entered()
-        if self._compaction_failed or compaction_recovery_pointer(self.storage_path).exists():
-            from swe.agents.memory.compaction_install import CompactionRecoveryError
+        if (
+            self._compaction_failed
+            or compaction_recovery_pointer(self.storage_path).exists()
+        ):
+            from swe.agents.memory.compaction_install import (
+                CompactionRecoveryError,
+            )
 
-            raise CompactionRecoveryError("Pending compaction must be recovered before saving")
+            raise CompactionRecoveryError(
+                "Pending compaction must be recovered before saving"
+            )
         if not isinstance(state, dict):
             raise ValueError("state must be a dict")
 
@@ -652,7 +668,9 @@ class SessionExecution:
 
 async def recover_archive_compaction(store, chat_id: str) -> None:
     """Make archive deletion respect an outstanding Session installation."""
-    intent = store.path_for(chat_id) / "async-compaction-v1" / "install-intent.json"
+    intent = (
+        store.path_for(chat_id) / "async-compaction-v1" / "install-intent.json"
+    )
     try:
         entry = json.loads(await asyncio.to_thread(intent.read_bytes))
     except FileNotFoundError:
@@ -664,7 +682,9 @@ async def recover_archive_compaction(store, chat_id: str) -> None:
     try:
         async with _session_write_scope(str(path), timeout_seconds=5.0):
             if intent.exists():
-                raise RuntimeError("Chat compaction recovery has not completed")
+                raise RuntimeError(
+                    "Chat compaction recovery has not completed"
+                )
     except TimeoutError as exc:
         from ..conversation_storage.errors import ConflictError
 

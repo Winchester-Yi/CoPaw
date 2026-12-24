@@ -334,6 +334,9 @@ def test_context_usage_returns_committed_numeric_snapshot(monkeypatch) -> None:
         "emergency_threshold_ratio",
         "status",
         "estimated",
+        "source",
+        "estimated_tokens",
+        "measurement",
         "as_of",
     }
 
@@ -394,7 +397,7 @@ def test_context_usage_marks_failed_capture_snapshot_stale_while_idle(
 def test_context_usage_treats_future_snapshot_as_unavailable(
     monkeypatch,
 ) -> None:
-    snapshot = {**_context_snapshot(), "schema_version": 2}
+    snapshot = {**_context_snapshot(), "schema_version": 3}
     session = _ContextSnapshotSession({CONTEXT_USAGE_STATE_KEY: snapshot})
 
     response = _client(monkeypatch, session=session).get(

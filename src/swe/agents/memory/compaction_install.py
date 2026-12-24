@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """Crash-safe installation of one asynchronously summarized message prefix."""
 
 from __future__ import annotations
@@ -80,7 +81,7 @@ def _read_base_locked(store, chat_id, messages):
     if sequence > head["last_event_sequence"]:
         return None
     events = tuple(
-        storage.events(head, record.applied_event_sequence, sequence)
+        storage.events(head, record.applied_event_sequence, sequence),
     )
     if len(events) != size:
         return None
@@ -99,7 +100,10 @@ def _read_base_locked(store, chat_id, messages):
 
 
 def capture_prefix(
-    store, chat_id, messages, summary
+    store,
+    chat_id,
+    messages,
+    summary,
 ) -> tuple[Prefix, CheckpointRecord] | None:
     with store._chat_lock(chat_id, timeout=0.1):
         return capture_prefix_locked(store, chat_id, messages, summary)
@@ -199,7 +203,7 @@ def recover_session(path: Path) -> bool:
         return False
     except (ValueError, OSError) as exc:
         raise CompactionRecoveryError(
-            "Cannot read Session compaction pointer"
+            "Cannot read Session compaction pointer",
         ) from exc
 
     try:
@@ -225,7 +229,7 @@ def recover_session(path: Path) -> bool:
                 or path.name != intent["session_file"]
             ):
                 raise ValueError(
-                    "Install intent does not belong to this Session"
+                    "Install intent does not belong to this Session",
                 )
 
             boundary_id = store._validate_chat_id(intent["boundary_id"])
@@ -290,7 +294,7 @@ def recover_session(path: Path) -> bool:
                     updated = _patched_memory(current, intent)
                     if fingerprint(updated) != intent["after"]:
                         raise ValueError(
-                            "Session repair does not match expected state"
+                            "Session repair does not match expected state",
                         )
                     patched_turns = _patched_turn_states(
                         current_turns,
@@ -298,11 +302,10 @@ def recover_session(path: Path) -> bool:
                     )
                     if (
                         intent.get("turn_after") is not None
-                        and fingerprint(patched_turns)
-                        != intent["turn_after"]
+                        and fingerprint(patched_turns) != intent["turn_after"]
                     ):
                         raise ValueError(
-                            "Session turn repair does not match expected state"
+                            "Session turn repair does not match expected state",
                         )
                     atomic_bytes(
                         path,
@@ -312,7 +315,7 @@ def recover_session(path: Path) -> bool:
                                 updated,
                                 revision + 1,
                                 patched_turns,
-                            )
+                            ),
                         ),
                     )
                 else:
@@ -320,14 +323,14 @@ def recover_session(path: Path) -> bool:
                 published = True
             else:
                 raise ValueError(
-                    "Archive and Session do not match install intent"
+                    "Archive and Session do not match install intent",
                 )
             _remove(intent_path)
             _remove(pointer)
             return published
     except Exception as exc:
         raise CompactionRecoveryError(
-            "Cannot safely recover Session compaction"
+            "Cannot safely recover Session compaction",
         ) from exc
 
 
@@ -335,7 +338,7 @@ def _patched_memory(memory: dict, intent: dict) -> dict:
     size = len(intent["ids"])
     messages = memory_messages(memory)
     if tuple(message["id"] for message in messages[:size]) != tuple(
-        intent["ids"]
+        intent["ids"],
     ):
         raise ValueError("Session prefix does not match install intent")
     return {
@@ -406,7 +409,8 @@ def install_prefix(
                 return None
             memory = memory_state(session)
             if not prefix.matches(
-                memory_messages(memory), memory.get("_compressed_summary", "")
+                memory_messages(memory),
+                memory.get("_compressed_summary", ""),
             ):
                 return None
             turn_states = session.get("turn_states")
@@ -440,7 +444,7 @@ def install_prefix(
             intent_path = _intent_path(store, chat_id)
             if intent_path.exists():
                 raise CompactionRecoveryError(
-                    "Chat already has a pending compaction"
+                    "Chat already has a pending compaction",
                 )
             atomic_bytes(
                 recovery_pointer(path),
@@ -449,7 +453,7 @@ def install_prefix(
                         "version": 1,
                         "chat_id": chat_id,
                         "boundary_id": boundary_id,
-                    }
+                    },
                 ),
             )
             atomic_bytes(intent_path, canonical_bytes(intent))
@@ -487,10 +491,10 @@ def install_prefix(
                 )
         except Exception as exc:
             raise CompactionRecoveryError(
-                "Published compaction boundary could not be read"
+                "Published compaction boundary could not be read",
             ) from exc
     if not recover_session(path):
         raise CompactionRecoveryError(
-            "Published compaction did not repair its Session"
+            "Published compaction did not repair its Session",
         )
     return boundary

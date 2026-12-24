@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """Durable ownership of one asynchronous compaction job per Chat epoch."""
 
 from __future__ import annotations
@@ -37,7 +38,11 @@ class CompactionJobs:
         )
 
     async def claim(
-        self, scope: JobScope, prefix: Prefix, model: str, owner: str
+        self,
+        scope: JobScope,
+        prefix: Prefix,
+        model: str,
+        owner: str,
     ):
         """Caller holds the Chat lock and has verified the authoritative base."""
         job_id = uuid4().hex

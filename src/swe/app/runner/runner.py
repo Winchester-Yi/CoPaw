@@ -7386,7 +7386,9 @@ class AgentRunner(Runner):
             if chunk_path is not None:
                 from .cron_history_chunks import total_content_count
 
-                existing_count = total_content_count(chunk_path, existing_state)
+                existing_count = total_content_count(
+                    chunk_path, existing_state
+                )
             (
                 merged_state,
                 existing_content,

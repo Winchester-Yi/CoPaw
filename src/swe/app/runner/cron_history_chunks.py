@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """Chunked storage for append-only Cron task session message content.
 
 Cron sessions never load history into the agent (``skip_history=True``); they
@@ -14,7 +15,10 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from ...agents.memory.checkpoint_storage_v2 import atomic_bytes, canonical_bytes
+from ...agents.memory.checkpoint_storage_v2 import (
+    atomic_bytes,
+    canonical_bytes,
+)
 
 MARKER_KEY = "chunked_history"
 MARKER_VERSION = 1
@@ -170,7 +174,9 @@ def hydrate_cron_state(session_path: Path | str, state: dict) -> dict:
         chunk_id = chunk.get("id") if isinstance(chunk, dict) else None
         if not isinstance(chunk_id, str):
             raise ValueError("Cron history chunk index is invalid")
-        content.extend(_load_chunk(session_path, value["generation"], chunk_id))
+        content.extend(
+            _load_chunk(session_path, value["generation"], chunk_id)
+        )
     if len(content) != index["count"]:
         raise ValueError("Cron history chunk count is invalid")
     result = dict(state)

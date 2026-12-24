@@ -1170,7 +1170,10 @@ async def lifespan(
 
     configure_cron_auth_repository(db_connection)
 
-    from .runner.async_compaction import configure_async_compaction, stop_async_compaction
+    from .runner.async_compaction import (
+        configure_async_compaction,
+        stop_async_compaction,
+    )
 
     configure_async_compaction(db_connection)
 

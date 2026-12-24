@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 import json
 from dataclasses import replace
 
@@ -30,7 +31,7 @@ def archived_session(tmp_path):
                 type="message_added",
                 facts={"message_id": message["id"], "role": "user"},
                 source_refs=(f"message:{message['id']}",),
-            )
+            ),
         )
     path = tmp_path / "sessions" / "test.json"
     path.parent.mkdir()
@@ -42,15 +43,21 @@ def archived_session(tmp_path):
             "memory": {
                 "content": [[m, []] for m in messages],
                 "_compressed_summary": "prior summary",
-            }
+            },
         },
     }
     path.write_text(json.dumps(state), encoding="utf-8")
     prefix, _ = compaction_install.capture_prefix(
-        store, CHAT, messages[:2], "prior summary"
+        store,
+        CHAT,
+        messages[:2],
+        "prior summary",
     )
     candidate = replace(
-        record, revision=1, source_revision=0, applied_event_sequence=2
+        record,
+        revision=1,
+        source_revision=0,
+        applied_event_sequence=2,
     )
     return path, store, storage, messages, prefix, candidate
 
@@ -102,7 +109,9 @@ async def test_install_preserves_suffix_and_uncommitted_session_fields(
 @pytest.mark.parametrize("published", [False, True])
 @pytest.mark.asyncio
 async def test_reopen_recovers_interrupted_install(
-    archived_session, monkeypatch, published
+    archived_session,
+    monkeypatch,
+    published,
 ):
     path, store, storage, messages, _, _ = archived_session
 
@@ -178,7 +187,8 @@ class _Jobs:
 
 @pytest.mark.asyncio
 async def test_prewarm_then_install_on_different_model(
-    archived_session, monkeypatch
+    archived_session,
+    monkeypatch,
 ):
     import asyncio
     from types import SimpleNamespace
@@ -221,7 +231,12 @@ async def test_prewarm_then_install_on_different_model(
     with tenant_context(tenant_id="default"):
         async with SessionExecution(str(path)) as execution:
             await service.prewarm(
-                agent, execution, store, CHAT, online[:2], None
+                agent,
+                execution,
+                store,
+                CHAT,
+                online[:2],
+                None,
             )
             assert not await service.install_ready(
                 agent,
@@ -287,7 +302,8 @@ def test_async_compaction_disabled_by_default():
 
 @pytest.mark.asyncio
 async def test_reopen_after_session_publication_is_idempotent(
-    archived_session, monkeypatch
+    archived_session,
+    monkeypatch,
 ):
     path, _, storage, messages, _, _ = archived_session
     remove = compaction_install._remove
@@ -308,7 +324,7 @@ async def test_reopen_after_session_publication_is_idempotent(
 
     async with SessionExecution(str(path)) as execution:
         assert execution.state["agent"]["memory"]["content"] == [
-            [messages[2], []]
+            [messages[2], []],
         ]
         assert execution.revision == 3
     manifest = ConversationArchiveStore._read_manifest(
@@ -377,7 +393,8 @@ async def test_legacy_summary_over_budget_does_not_call_model():
 
 @pytest.mark.asyncio
 async def test_recovery_blocks_unrecognized_session_changes(
-    archived_session, monkeypatch
+    archived_session,
+    monkeypatch,
 ):
     path, _, storage, _, _, _ = archived_session
 
@@ -435,13 +452,13 @@ async def test_runner_binding_requires_opt_in_and_unshared_session(
     )
     path = path.rename(
         path.with_name(
-            async_compaction.session_filename(chat.session_id, chat.user_id)
+            async_compaction.session_filename(chat.session_id, chat.user_id),
         ),
     )
     compact = ContextCompactConfig()
     agent = SimpleNamespace(
         _agent_config=SimpleNamespace(
-            running=SimpleNamespace(context_compact=compact)
+            running=SimpleNamespace(context_compact=compact),
         ),
         memory=SimpleNamespace(chat_checkpoint_store=store),
     )
@@ -453,7 +470,10 @@ async def test_runner_binding_requires_opt_in_and_unshared_session(
     request = SimpleNamespace(execution_origin=None)
     async with SessionExecution(str(path)) as execution:
         await async_compaction.bind_compaction_execution(
-            owner, runtime, execution, request
+            owner,
+            runtime,
+            execution,
+            request,
         )
         assert not getattr(agent, "_async_compaction_binding", None)
         manager.list_chats.assert_not_awaited()
@@ -462,25 +482,36 @@ async def test_runner_binding_requires_opt_in_and_unshared_session(
         legacy_root = storage.root_path.with_suffix(".backup")
         storage.root_path.rename(legacy_root)
         await async_compaction.bind_compaction_execution(
-            owner, runtime, execution, request
+            owner,
+            runtime,
+            execution,
+            request,
         )
         assert not getattr(agent, "_async_compaction_binding", None)
         manager.list_chats.assert_not_awaited()
 
         legacy_root.rename(storage.root_path)
         await async_compaction.bind_compaction_execution(
-            owner, runtime, execution, request
+            owner,
+            runtime,
+            execution,
+            request,
         )
         assert agent._async_compaction_binding == (service, execution, store)
 
         manager.list_chats.return_value = [
             chat,
             SimpleNamespace(
-                id="another", session_id=chat.session_id, user_id=chat.user_id
+                id="another",
+                session_id=chat.session_id,
+                user_id=chat.user_id,
             ),
         ]
         await async_compaction.bind_compaction_execution(
-            owner, runtime, execution, request
+            owner,
+            runtime,
+            execution,
+            request,
         )
         assert agent._async_compaction_binding is None
 
@@ -507,10 +538,14 @@ async def test_candidate_preserves_unresolved_work_without_new_completion_eviden
     base = storage.record(storage.head())
     step = NextStep("Follow up with operations", ("message:older",))
     blocked = ProgressItem(
-        "Waiting on approval", "blocked", ("message:older",)
+        "Waiting on approval",
+        "blocked",
+        ("message:older",),
     )
     base = replace(
-        base, next_steps=(step,), progress=ProgressState(blocked=(blocked,))
+        base,
+        next_steps=(step,),
+        progress=ProgressState(blocked=(blocked,)),
     )
 
     progress = {"in_progress": [], "blocked": [], "done": []}
@@ -526,21 +561,23 @@ async def test_candidate_preserves_unresolved_work_without_new_completion_eviden
                         else "message:older"
                     ),
                 ],
-            }
+            },
         ]
     response = SimpleNamespace(
         content=[
             {
                 "type": "text",
                 "text": json.dumps({"next_steps": [], "progress": progress}),
-            }
+            },
         ],
         usage=None,
     )
     model = AsyncMock(return_value=response, max_input_length=100_000)
     formatter = SimpleNamespace(format=AsyncMock(return_value=[]))
     monkeypatch.setattr(
-        async_compaction, "prepare_model_config_async", AsyncMock()
+        async_compaction,
+        "prepare_model_config_async",
+        AsyncMock(),
     )
     monkeypatch.setattr(
         async_compaction,
@@ -619,10 +656,11 @@ async def test_retry_uses_post_compaction_snapshot_and_rejects_older_snapshot(
     async with SessionExecution(str(path)) as execution:
         before = execution.revision
         await execution.install_compaction(
-            lambda: _install(archived_session), lambda _: None
+            lambda: _install(archived_session),
+            lambda _: None,
         )
         result = {
-            "memory": {"content": ["tool result obtained after compaction"]}
+            "memory": {"content": ["tool result obtained after compaction"]},
         }
         agent = SimpleNamespace(
             state_dict=Mock(return_value=result),
@@ -654,7 +692,8 @@ async def test_retry_uses_post_compaction_snapshot_and_rejects_older_snapshot(
             coerce_user_id=str,
             session_execution=execution,
             retry_state_snapshot=_retry_snapshot_for_execution(
-                retry_state, execution
+                retry_state,
+                execution,
             ),
         )
         loaded.load_state_dict.assert_called_once_with(result)

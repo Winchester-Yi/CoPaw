@@ -1029,12 +1029,17 @@ class ConversationArchiveStore:
         if self._tombstone_path(canonical_chat_id).exists():
             raise ValueError("Conversation archive has been deleted")
         chat_dir = self.path_for(canonical_chat_id)
-        if boundary_id is None and (
-            chat_dir / "async-compaction-v1" / "install-intent.json"
-        ).exists():
+        if (
+            boundary_id is None
+            and (
+                chat_dir / "async-compaction-v1" / "install-intent.json"
+            ).exists()
+        ):
             from .compaction_install import CompactionRecoveryError
 
-            raise CompactionRecoveryError("Recover Session compaction before archiving")
+            raise CompactionRecoveryError(
+                "Recover Session compaction before archiving"
+            )
         chat_dir.mkdir(parents=True, exist_ok=True)
         boundary = ConversationArchiveBoundary(
             id=boundary_id or str(uuid.uuid4()),
@@ -1268,7 +1273,9 @@ class ConversationArchiveStore:
         if (intent_dir / "install-intent.json").exists():
             from .compaction_install import CompactionRecoveryError
 
-            raise CompactionRecoveryError("Recover Session compaction before writing checkpoint")
+            raise CompactionRecoveryError(
+                "Recover Session compaction before writing checkpoint"
+            )
         span = _checkpoint_span(canonical_chat_id, "save")
         with span or nullcontext():
             self._write_checkpoint_locked(canonical_chat_id, record)
@@ -1520,10 +1527,14 @@ class ConversationArchiveStore:
         canonical_chat_id = self._validate_chat_id(chat_id)
         with self._chat_lock(canonical_chat_id):
             chat_dir = self.path_for(canonical_chat_id)
-            if (chat_dir / "async-compaction-v1" / "install-intent.json").exists():
+            if (
+                chat_dir / "async-compaction-v1" / "install-intent.json"
+            ).exists():
                 from .compaction_install import CompactionRecoveryError
 
-                raise CompactionRecoveryError("Recover Session compaction before resetting epoch")
+                raise CompactionRecoveryError(
+                    "Recover Session compaction before resetting epoch"
+                )
             v2 = self._storage_for_write(canonical_chat_id)
             prior_epoch = self._read_current_epoch(chat_dir)
             prior_record = self._read_checkpoint_locked(
@@ -2048,7 +2059,8 @@ class ConversationArchiveStore:
     def needs_compaction_delete_lock(self, chat_id: str) -> bool:
         directory = self.path_for(chat_id) / "async-compaction-v1"
         return (directory / "install-intent.json").is_file() or next(
-            (directory / "candidates").glob("*.json"), None,
+            (directory / "candidates").glob("*.json"),
+            None,
         ) is not None
 
     async def delete_chat(self, chat_id: str) -> None:
@@ -2068,10 +2080,14 @@ class ConversationArchiveStore:
         canonical_chat_id = self._validate_chat_id(chat_id)
         chat_dir = self.path_for(canonical_chat_id)
         with self._chat_lock(canonical_chat_id):
-            if (chat_dir / "async-compaction-v1" / "install-intent.json").exists():
+            if (
+                chat_dir / "async-compaction-v1" / "install-intent.json"
+            ).exists():
                 from ...app.conversation_storage.errors import ConflictError
 
-                raise ConflictError("Recover Session compaction before deleting Chat")
+                raise ConflictError(
+                    "Recover Session compaction before deleting Chat"
+                )
             self._atomic_write(self._tombstone_path(canonical_chat_id), "")
             if chat_dir.exists():
                 shutil.rmtree(chat_dir)
@@ -2531,9 +2547,7 @@ class ConversationArchiveStore:
                     "Conversation archive manifest has invalid boundaries",
                 )
             sealed = (
-                cls._write_index_segment(chat_dir, old, None)
-                if old
-                else None
+                cls._write_index_segment(chat_dir, old, None) if old else None
             )
             header = {
                 "version": 2,
@@ -2828,7 +2842,9 @@ class ConversationArchiveStore:
         return self._dialog_root / ".locks" / f"{canonical_chat_id}.lock"
 
     @contextlib.contextmanager
-    def _chat_lock(self, canonical_chat_id: str, *, timeout: float | None = None):
+    def _chat_lock(
+        self, canonical_chat_id: str, *, timeout: float | None = None
+    ):
         lock_path = self.chat_lock_path(canonical_chat_id)
         lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with lock_path.open("a+", encoding="utf-8") as lock_file:
@@ -2838,11 +2854,15 @@ class ConversationArchiveStore:
                 deadline = monotonic() + timeout
                 while True:
                     try:
-                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(
+                            lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB
+                        )
                         break
                     except BlockingIOError:
                         if monotonic() >= deadline:
-                            raise TimeoutError("Chat compaction lock is busy") from None
+                            raise TimeoutError(
+                                "Chat compaction lock is busy"
+                            ) from None
                         sleep(min(0.01, max(0.0, deadline - monotonic())))
             try:
                 yield
@@ -3137,7 +3157,8 @@ def attach_conversation_archive(
 
         with span or nullcontext():
             active = await restore_checkpoint_projection(
-                head, previous_projection=previous_projection,
+                head,
+                previous_projection=previous_projection,
             )
             if span is not None:
                 span.end(

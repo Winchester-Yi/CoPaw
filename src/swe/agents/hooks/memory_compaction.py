@@ -120,6 +120,16 @@ class MemoryCompactionHook:
         self._precompaction_watermarks: dict[tuple[str, int], int] = {}
         self._precompaction_tasks: dict[tuple[str, int], asyncio.Task] = {}
 
+    @staticmethod
+    async def _calibrate_projected_tokens(agent, projected: int) -> int:
+        try:
+            from ..context_measurement import calibrated_context_tokens
+
+            calibrated = await calibrated_context_tokens(agent, projected)
+        except Exception:
+            return projected
+        return projected if calibrated is None else calibrated
+
     async def _apply_checkpoint_budget_stage(
         self,
         agent: ReActAgent,
@@ -407,10 +417,12 @@ class MemoryCompactionHook:
         token_counter: Any,
         messages: list[Msg],
         fixed_text: str,
+        tools: list[dict] | None = None,
     ) -> int:
-        """Count online messages and fixed prompt context independently."""
+        """Count online messages, fixed prompt context and tool definitions."""
         message_tokens = await token_counter.count(
             messages=[message.to_dict() for message in messages],
+            tools=tools or None,
         )
         fixed_text_tokens = await token_counter.count(
             messages=[],
@@ -608,6 +620,7 @@ class MemoryCompactionHook:
             )
 
         projected = await measure(messages, memory.get_compressed_summary() or "")
+        projected = await self._calibrate_projected_tokens(agent, projected)
         decision = decide_context_budget(
             projected, running_config.max_input_length, running_config.context_compact,
         )
@@ -655,6 +668,10 @@ class MemoryCompactionHook:
                 installed = False
             if installed:
                 projected = await remeasure()
+                projected = await self._calibrate_projected_tokens(
+                    agent,
+                    projected,
+                )
                 if self._below_fallback_threshold(running_config, projected):
                     return
                 summary_tokens = await counter.count(
@@ -770,6 +787,11 @@ class MemoryCompactionHook:
                 messages,
                 (agent.sys_prompt or "")
                 + (memory.get_compressed_summary() or ""),
+                agent.toolkit.get_json_schemas(),
+            )
+            projected_tokens = await self._calibrate_projected_tokens(
+                agent,
+                projected_tokens,
             )
 
             async def remeasure_projected_tokens() -> int:
@@ -782,6 +804,11 @@ class MemoryCompactionHook:
                     refreshed_messages,
                     (agent.sys_prompt or "")
                     + (memory.get_compressed_summary() or ""),
+                    agent.toolkit.get_json_schemas(),
+                )
+                projected_tokens = await self._calibrate_projected_tokens(
+                    agent,
+                    projected_tokens,
                 )
                 return projected_tokens
 

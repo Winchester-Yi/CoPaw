@@ -383,7 +383,9 @@ async def test_automatic_title_rejects_concurrent_metadata_change(entry):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("has_candidate", [False, True])
 async def test_delete_only_waits_for_sessions_with_compaction_artifacts(
-    tmp_path, monkeypatch, has_candidate,
+    tmp_path,
+    monkeypatch,
+    has_candidate,
 ):
     from contextlib import asynccontextmanager
 
@@ -395,11 +397,17 @@ async def test_delete_only_waits_for_sessions_with_compaction_artifacts(
     archive = ConversationArchiveStore(tmp_path / "dialog")
     manager = ChatManager(repo=repo, archive_store=archive)
     chat = await manager.get_or_create_chat("test", "user")
-    path = tmp_path / "sessions" / session.session_filename(chat.session_id, chat.user_id)
+    path = (
+        tmp_path
+        / "sessions"
+        / session.session_filename(chat.session_id, chat.user_id)
+    )
     path.parent.mkdir()
     path.write_text("{}", encoding="utf-8")
     if has_candidate:
-        candidates = archive.path_for(chat.id) / "async-compaction-v1" / "candidates"
+        candidates = (
+            archive.path_for(chat.id) / "async-compaction-v1" / "candidates"
+        )
         candidates.mkdir(parents=True)
         (candidates / "ready.json").write_text("{}", encoding="utf-8")
 

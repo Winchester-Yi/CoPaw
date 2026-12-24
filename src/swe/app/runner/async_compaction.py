@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """Runner-owned asynchronous checkpoint compaction, disabled by default."""
 
 from __future__ import annotations
@@ -62,7 +63,9 @@ _IO_TIMEOUT = 0.1
 
 
 def _render_summary(
-    base: CheckpointRecord, candidate: CheckpointRecord, previous: str
+    base: CheckpointRecord,
+    candidate: CheckpointRecord,
+    previous: str,
 ) -> str:
     return inherit_checkpoint_summary(
         previous,
@@ -180,7 +183,8 @@ def _portable_messages(messages: list[dict]) -> bool:
             for block in content:
                 output = block.get("output")
                 if block.get("type") == "tool_result" and isinstance(
-                    output, list
+                    output,
+                    list,
                 ):
                     if any(
                         not isinstance(item, dict)
@@ -252,7 +256,7 @@ async def _summarize(
         )
         if len(output.encode("utf-8")) > _MAX_BYTES:
             raise ValueError(
-                "Compaction model output exceeds the candidate size limit"
+                "Compaction model output exceeds the candidate size limit",
             )
         data = base.to_dict()
         semantic = json.loads(output)
@@ -285,7 +289,7 @@ async def _summarize(
                         *base.constraints_and_preferences,
                         *candidate.constraints_and_preferences,
                     ),
-                )
+                ),
             ),
         )
         candidate = _inherit_unresolved_work(base, candidate, prefix)
@@ -332,7 +336,13 @@ class AsyncCompaction:
         )
 
     async def prewarm(
-        self, agent, execution, store, chat_id, messages, counter
+        self,
+        agent,
+        execution,
+        store,
+        chat_id,
+        messages,
+        counter,
     ):
         if self.closed or self.starting + len(self.tasks) >= 2 or not messages:
             return
@@ -354,12 +364,14 @@ class AsyncCompaction:
             ):
                 return
             slot = ModelSlotConfig(
-                provider_id=provider.id, model=resolved["model"]
+                provider_id=provider.id,
+                model=resolved["model"],
             )
             provider = copy.deepcopy(provider)
             model = f"{slot.provider_id}/{slot.model}"
             async with AsyncSessionFileLock(
-                store.chat_lock_path(chat_id), timeout_seconds=_IO_TIMEOUT
+                store.chat_lock_path(chat_id),
+                timeout_seconds=_IO_TIMEOUT,
             ):
                 captured = await _durable_thread(
                     capture_prefix_locked,
@@ -382,18 +394,23 @@ class AsyncCompaction:
                         "previous_summary": summary,
                         "checkpoint": base.to_dict(),
                         "messages": data,
-                    }
+                    },
                 )
                 if len(payload) > _MAX_BYTES:
                     return
                 scope = self._scope(store, chat_id, base.epoch)
                 async with asyncio.timeout(_IO_TIMEOUT):
                     job = await self.jobs.claim(
-                        scope, prefix, model, self.owner
+                        scope,
+                        prefix,
+                        model,
+                        self.owner,
                     )
                 if job:
                     await _durable_thread(
-                        _prune_obsolete_candidates, store, chat_id
+                        _prune_obsolete_candidates,
+                        store,
+                        chat_id,
                     )
             if not job or self.closed:
                 return
@@ -476,11 +493,11 @@ class AsyncCompaction:
                         "model": model_label,
                         "prefix": asdict(prefix),
                         "checkpoint": candidate.to_dict(),
-                    }
+                    },
                 )
                 if len(value) > _MAX_BYTES:
                     raise ValueError(
-                        "Checkpoint candidate exceeds the file size limit"
+                        "Checkpoint candidate exceeds the file size limit",
                     )
                 path = self._candidate_path(store, scope.chat_id, candidate_id)
                 async with AsyncSessionFileLock(
@@ -507,7 +524,7 @@ class AsyncCompaction:
                                 self.owner,
                                 candidate_id,
                                 usage,
-                            )
+                            ),
                         )
                     if not ready:
                         await _durable_thread(path.unlink, True)
@@ -545,7 +562,8 @@ class AsyncCompaction:
                 await self.jobs.finish(scope, job, original_state, state)
         except Exception:
             logger.info(
-                "Compaction status update failed: chat=%s", scope.chat_id
+                "Compaction status update failed: chat=%s",
+                scope.chat_id,
             )
 
     async def install_ready(
@@ -563,7 +581,9 @@ class AsyncCompaction:
         if self.closed:
             return False
         scope = self._scope(
-            store, chat_id, agent.memory._chat_checkpoint_epoch
+            store,
+            chat_id,
+            agent.memory._chat_checkpoint_epoch,
         )
         async with asyncio.timeout(_IO_TIMEOUT):
             row = await self.jobs.ready(scope)
@@ -582,7 +602,7 @@ class AsyncCompaction:
                 return False
             metadata = value["prefix"]
             prefix = Prefix(
-                **{**metadata, "message_ids": tuple(metadata["message_ids"])}
+                **{**metadata, "message_ids": tuple(metadata["message_ids"])},
             )
             if (
                 prefix.epoch != scope.epoch
@@ -590,7 +610,7 @@ class AsyncCompaction:
                 or prefix.base_sequence != row["base_sequence"]
             ):
                 raise ValueError(
-                    "Candidate registration does not match prefix"
+                    "Candidate registration does not match prefix",
                 )
             candidate = CheckpointRecord.from_dict(value["checkpoint"])
         except (OSError, ValueError, KeyError, TypeError):
@@ -603,17 +623,19 @@ class AsyncCompaction:
         summary = agent.memory.get_compressed_summary() or ""
         online = [message.to_dict() for message in messages[:size]]
         if not prefix.matches(online, summary) or not _portable_messages(
-            online
+            online,
         ):
             await self._finish(scope, row["job_id"], "ready", "stale")
             return False
         memory = memory_state(execution.state)
         if not prefix.matches(
-            memory_messages(memory), memory.get("_compressed_summary", "")
+            memory_messages(memory),
+            memory.get("_compressed_summary", ""),
         ):
             return False
         async with AsyncSessionFileLock(
-            store.chat_lock_path(chat_id), timeout_seconds=_IO_TIMEOUT
+            store.chat_lock_path(chat_id),
+            timeout_seconds=_IO_TIMEOUT,
         ):
             base = await _durable_thread(
                 validate_prefix_locked,
@@ -663,7 +685,8 @@ class AsyncCompaction:
             await asyncio.to_thread(path.unlink, missing_ok=True)
         except OSError:
             logger.info(
-                "Compaction candidate cleanup is pending: chat=%s", chat_id
+                "Compaction candidate cleanup is pending: chat=%s",
+                chat_id,
             )
         increment("async_compaction_candidate_installed")
         current = getattr(agent, "_resolved_model_slot", {}) or {}
@@ -746,7 +769,8 @@ async def bind_compaction_execution(owner, runtime, execution, request):
         return
     store = getattr(agent.memory, "chat_checkpoint_store", None)
     if not isinstance(store, ConversationArchiveStore) or not session_matches(
-        execution.storage_path, store
+        execution.storage_path,
+        store,
     ):
         return
     chat = runtime.chat

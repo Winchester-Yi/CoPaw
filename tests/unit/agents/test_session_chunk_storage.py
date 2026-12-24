@@ -72,11 +72,14 @@ async def test_boundary_epoch_replaces_evidence_and_sharded_manifest_reads(
         refs=["message:3"],
     )
     assert [message.id for message in recovered] == ["message:3"]
-    assert await store.recover_evidence(
-        chat_id,
-        epoch=2,
-        refs=["message:3"],
-    ) == []
+    assert (
+        await store.recover_evidence(
+            chat_id,
+            epoch=2,
+            refs=["message:3"],
+        )
+        == []
+    )
 
 
 @pytest.mark.asyncio
@@ -134,7 +137,9 @@ def test_archiveable_turn_ids_requires_terminal_anchor_in_prefix() -> None:
     ) == ["t-1", "t-3"]
 
 
-def test_turn_state_chunk_roundtrip_and_tamper_detection(tmp_path: Path) -> None:
+def test_turn_state_chunk_roundtrip_and_tamper_detection(
+    tmp_path: Path,
+) -> None:
     chat_id = str(uuid.uuid4())
     boundary_id = str(uuid.uuid4())
     chat_dir = tmp_path / "dialog" / chat_id
@@ -144,9 +149,10 @@ def test_turn_state_chunk_roundtrip_and_tamper_detection(tmp_path: Path) -> None
     }
     turn_state_chunks.write_turn_chunk(chat_dir, chat_id, boundary_id, turns)
 
-    assert turn_state_chunks.load_turn_state(chat_dir, "turn-1") == turns[
-        "turn-1"
-    ]
+    assert (
+        turn_state_chunks.load_turn_state(chat_dir, "turn-1")
+        == turns["turn-1"]
+    )
     assert turn_state_chunks.load_archived_turn_states(chat_dir) == turns
     sidecar = chat_dir / f"{boundary_id}.turns.json"
     payload = json.loads(sidecar.read_bytes())
@@ -160,7 +166,9 @@ def test_turn_state_chunk_roundtrip_and_tamper_detection(tmp_path: Path) -> None
         turn_state_chunks.load_turn_chunk(chat_dir, boundary_id)
 
 
-def test_cron_history_chunks_append_migrate_and_rewrite(tmp_path: Path) -> None:
+def test_cron_history_chunks_append_migrate_and_rewrite(
+    tmp_path: Path,
+) -> None:
     session_path = tmp_path / "sessions" / "cron-session.json"
     session_path.parent.mkdir(parents=True)
     legacy = {
@@ -178,9 +186,9 @@ def test_cron_history_chunks_append_migrate_and_rewrite(tmp_path: Path) -> None:
     )
     assert first["agent"]["memory"]["content"] == []
     assert cron_history_chunks.total_content_count(session_path, first) == 3
-    assert cron_history_chunks.hydrate_cron_state(session_path, first)["agent"][
-        "memory"
-    ]["content"] == ["m1", "m2", "m3"]
+    assert cron_history_chunks.hydrate_cron_state(session_path, first)[
+        "agent"
+    ]["memory"]["content"] == ["m1", "m2", "m3"]
 
     second = cron_history_chunks.persist_saved_cron_content(
         session_path,
@@ -202,8 +210,12 @@ def test_cron_history_chunks_append_migrate_and_rewrite(tmp_path: Path) -> None:
         hydrated,
     )
     assert rewritten["agent"]["memory"]["content"] == []
-    assert cron_history_chunks.total_content_count(session_path, rewritten) == 2
+    assert (
+        cron_history_chunks.total_content_count(session_path, rewritten) == 2
+    )
     assert cron_history_chunks.hydrate_cron_state(
         session_path,
         rewritten,
-    )["agent"]["memory"]["content"] == ["m1", "m3"]
+    )[
+        "agent"
+    ]["memory"]["content"] == ["m1", "m3"]

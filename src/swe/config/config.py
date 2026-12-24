@@ -419,6 +419,13 @@ class ContextCompactConfig(BaseModel):
         description="Prewarm one checkpoint candidate for supported Sessions",
     )
 
+    provider_usage_enabled: bool = Field(
+        default=False,
+        description=(
+            "Calibrate context occupancy with provider-reported prompt tokens"
+        ),
+    )
+
     lightweight_governance_ratio: float = Field(
         default=0.65,
         ge=0.30,
