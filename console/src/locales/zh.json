@@ -1093,6 +1093,8 @@
     "contextCompactTitle": "上下文压缩配置",
     "contextCompactEnabled": "启用上下文压缩",
     "contextCompactEnabledTooltip": "自动压缩上下文，防止上下文窗口溢出",
+    "asyncCompactionEnabled": "启用压缩后台预热",
+    "asyncCompactionEnabledTooltip": "需同时启用上下文压缩。系统会在达到预热阈值后提前生成摘要，压缩时可直接使用已就绪的摘要。",
     "tokenCountModel": "Token 计数模型",
     "tokenCountModelTooltip": "用于精确计算 token 数量的模型名称，填 default 使用内置估算",
     "tokenCountModelPlaceholder": "填写模型名称或 default",

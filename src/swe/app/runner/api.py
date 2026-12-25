@@ -1775,7 +1775,27 @@ async def _hydrate_history_turn(session, chat, state, msgid):
 async def _select_history_turns(session, chat, state, turn_ids):
     """Project selected cold turns without expanding the complete ledger."""
     if state.get("schema_version") != 3:
-        return state
+        getter = getattr(session, "get_turn_state", None)
+        if not callable(getter):
+            return state
+        turns = dict(state.get("turn_states", {}))
+        changed = False
+        for turn_id in dict.fromkeys(turn_ids):
+            if turn_id in turns:
+                continue
+            turn = await getter(
+                chat.session_id,
+                chat.user_id,
+                state,
+                turn_id,
+                chat_id=chat.id,
+            )
+            if turn is not None:
+                turns[turn_id] = turn
+                changed = True
+        if not changed:
+            return state
+        return {**state, "turn_states": turns}
     from .turn_ledger import TurnHistorySnapshot
 
     turns = dict(state.get("turn_states", {}))
@@ -1785,6 +1805,7 @@ async def _select_history_turns(session, chat, state, turn_ids):
             chat.user_id,
             state,
             turn_id,
+            chat_id=chat.id,
         )
         if turn is not None:
             turns[turn_id] = turn

@@ -80,6 +80,9 @@ class TokenRecordingModelWrapper(ChatModelBase):
                 completion_tokens=ct,
                 at_date=date.today(),
             )
+        from ..agents.context_measurement import notify_provider_usage
+
+        notify_provider_usage(usage)
 
     async def __call__(
         self,

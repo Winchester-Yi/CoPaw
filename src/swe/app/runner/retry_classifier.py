@@ -9,6 +9,11 @@ import asyncio
 import errno
 import re
 
+from ...agents.memory.compaction_errors import (
+    CompactionContextOverflow,
+    CompactionRecoveryError,
+)
+
 # Token 速率限制及类似错误的消息关键词
 _TOKEN_LIMIT_PATTERNS = [
     re.compile(r"token.*上限", re.IGNORECASE),
@@ -59,26 +64,13 @@ except ImportError:
     pass
 
 
-def _has_retryable_status_in_chain(exc: BaseException) -> bool:
-    """检查异常及其异常链（__cause__ / __context__）中是否存在可重试的 status_code。
-
-    当异常被上层框架包装为 RuntimeError 等通用类型时，原始的
-    APIStatusError(status_code=432) 会作为 __cause__ 或 __context__
-    存在。遍历异常链可以穿透包装层识别真正的可重试错误。
-    """
+def _exception_chain(exc: BaseException):
     visited: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in visited:
         visited.add(id(current))
-        status_code = getattr(current, "status_code", None)
-        if status_code is not None and status_code in _RETRYABLE_STATUS_CODES:
-            return True
-        current = getattr(current, "__cause__", None) or getattr(
-            current,
-            "__context__",
-            None,
-        )
-    return False
+        yield current
+        current = current.__cause__ or current.__context__
 
 
 def is_query_retryable(exc: BaseException) -> bool:
@@ -98,8 +90,18 @@ def is_query_retryable(exc: BaseException) -> bool:
     if isinstance(exc, asyncio.CancelledError):
         return False
 
+    chain = tuple(_exception_chain(exc))
+    if any(
+        isinstance(error, (CompactionRecoveryError, CompactionContextOverflow))
+        for error in chain
+    ):
+        return False
+
     # 通过 status_code 属性识别 HTTP 错误（含异常链穿透）
-    if _has_retryable_status_in_chain(exc):
+    if any(
+        getattr(error, "status_code", None) in _RETRYABLE_STATUS_CODES
+        for error in chain
+    ):
         return True
 
     # 通过异常类型识别网络错误

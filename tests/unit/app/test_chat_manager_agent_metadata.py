@@ -378,3 +378,55 @@ async def test_automatic_title_rejects_concurrent_metadata_change(entry):
     stored = await repo.get_chat(chat.id)
     assert stored.name == "hello"
     assert stored.meta["concurrent"] == "preserve"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_candidate", [False, True])
+async def test_delete_only_waits_for_sessions_with_compaction_artifacts(
+    tmp_path,
+    monkeypatch,
+    has_candidate,
+):
+    from contextlib import asynccontextmanager
+
+    from swe.app.conversation_storage.errors import ConflictError
+    from swe.app.runner.manager import ChatManager
+    from swe.app.runner import session
+
+    repo = _InMemoryChatRepo()
+    archive = ConversationArchiveStore(tmp_path / "dialog")
+    manager = ChatManager(repo=repo, archive_store=archive)
+    chat = await manager.get_or_create_chat("test", "user")
+    path = (
+        tmp_path
+        / "sessions"
+        / session.session_filename(chat.session_id, chat.user_id)
+    )
+    path.parent.mkdir()
+    path.write_text("{}", encoding="utf-8")
+    if has_candidate:
+        candidates = (
+            archive.path_for(chat.id) / "async-compaction-v1" / "candidates"
+        )
+        candidates.mkdir(parents=True)
+        (candidates / "ready.json").write_text("{}", encoding="utf-8")
+
+    waits = []
+
+    @asynccontextmanager
+    async def busy(path, *, timeout_seconds=None):
+        waits.append(path)
+        raise TimeoutError("Session lock busy")
+        yield  # this context manager never acquires the simulated lock
+
+    monkeypatch.setattr(session, "_session_write_scope", busy)
+
+    if has_candidate:
+        with pytest.raises(ConflictError, match="Chat is busy"):
+            await manager.delete_chats([chat.id])
+        assert await repo.get_chat(chat.id) == chat
+        assert waits == [str(path)]
+    else:
+        assert await manager.delete_chats([chat.id])
+        assert await repo.get_chat(chat.id) is None
+        assert not waits

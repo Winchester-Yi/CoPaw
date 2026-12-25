@@ -14,7 +14,7 @@ from ...agents.utils import get_swe_token_counter
 
 CONTEXT_USAGE_STATE_KEY = "context_usage"
 CONTEXT_USAGE_INVALID_STATE_KEY = "context_usage_invalid"
-CONTEXT_USAGE_SCHEMA_VERSION = 1
+CONTEXT_USAGE_SCHEMA_VERSION = 2
 
 
 class ContextUsageStatus(str, Enum):
@@ -32,7 +32,11 @@ class ContextUsageSnapshot(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal[1] = CONTEXT_USAGE_SCHEMA_VERSION
+    schema_version: int = Field(
+        default=CONTEXT_USAGE_SCHEMA_VERSION,
+        ge=1,
+        le=CONTEXT_USAGE_SCHEMA_VERSION,
+    )
     used_tokens: int = Field(ge=0)
     max_tokens: int = Field(gt=0)
     remaining_tokens: int = Field(ge=0)
@@ -45,6 +49,9 @@ class ContextUsageSnapshot(BaseModel):
     emergency_threshold_ratio: float = Field(ge=0, le=1)
     status: ContextUsageStatus
     estimated: bool = True
+    source: Literal["provider_calibrated", "estimate"] = "estimate"
+    estimated_tokens: int | None = None
+    measurement: dict[str, Any] | None = None
     as_of: datetime
 
 
@@ -122,17 +129,13 @@ def _status_for_ratio(
     return ContextUsageStatus.NORMAL
 
 
-async def capture_context_usage(
+async def estimate_context_usage_parts(
     agent: Any,
     cleaned_agent_state: dict[str, Any],
-    *,
-    sampled_at: datetime | None = None,
-) -> ContextUsageSnapshot:
-    """Estimate categorized persisted context without calling the model."""
+) -> dict[str, int]:
+    """Count the fixed prompt, tool schemas, and persisted online messages."""
     agent_config = agent._agent_config  # pylint: disable=protected-access
     running = agent_config.running
-    compact = running.context_compact
-    max_tokens = int(running.max_input_length)
     counter = get_swe_token_counter(agent_config)
 
     sys_prompt = agent.sys_prompt or ""
@@ -154,6 +157,74 @@ async def capture_context_usage(
     )
     used_tokens = (
         system_context_tokens + tool_definition_tokens + conversation_tokens
+    )
+    return {
+        "max_tokens": int(running.max_input_length),
+        "used_tokens": used_tokens,
+        "system_context_tokens": system_context_tokens,
+        "tool_definition_tokens": tool_definition_tokens,
+        "conversation_tokens": conversation_tokens,
+    }
+
+
+def _measurement_payload(measurement: dict[str, Any] | None, *, applied: bool) -> dict[str, Any] | None:
+    if not isinstance(measurement, dict):
+        return None
+    keys = (
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "cached_tokens",
+        "reasoning_tokens",
+        "provider_id",
+        "model",
+        "system_fingerprint",
+        "captured_at",
+        "estimated_at_call",
+    )
+    payload = {key: measurement.get(key) for key in keys}
+    payload["anchor_applied"] = bool(applied)
+    return payload
+
+
+async def capture_context_usage(
+    agent: Any,
+    cleaned_agent_state: dict[str, Any],
+    *,
+    sampled_at: datetime | None = None,
+) -> ContextUsageSnapshot:
+    """Estimate categorized persisted context without calling the model."""
+    running = agent._agent_config.running  # pylint: disable=protected-access
+    compact = running.context_compact
+    parts = await estimate_context_usage_parts(agent, cleaned_agent_state)
+    max_tokens = parts["max_tokens"]
+    used_tokens = parts["used_tokens"]
+    estimated_tokens = used_tokens
+    system_context_tokens = parts["system_context_tokens"]
+    tool_definition_tokens = parts["tool_definition_tokens"]
+    conversation_tokens = parts["conversation_tokens"]
+    measurement = getattr(agent, "_provider_usage_measurement", None)
+    applied = False
+    source: Literal["provider_calibrated", "estimate"] = "estimate"
+    if getattr(compact, "provider_usage_enabled", False) and isinstance(
+        measurement,
+        dict,
+    ):
+        try:
+            from ...agents.context_measurement import (
+                calibrated_context_tokens,
+            )
+
+            calibrated = await calibrated_context_tokens(agent, used_tokens)
+        except Exception:
+            calibrated = used_tokens
+        if calibrated is not None:
+            used_tokens = max(used_tokens, calibrated)
+            applied = True
+            source = "provider_calibrated"
+    measurement_payload = _measurement_payload(
+        measurement,
+        applied=applied,
     )
     usage_ratio = used_tokens / max_tokens
     governance_ratio = float(compact.lightweight_governance_ratio)
@@ -177,5 +248,8 @@ async def capture_context_usage(
             active_ratio=active_ratio,
             emergency_ratio=emergency_ratio,
         ),
+        source=source,
+        estimated_tokens=estimated_tokens,
+        measurement=measurement_payload,
         as_of=sampled_at or datetime.now(timezone.utc),
     )

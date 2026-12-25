@@ -136,7 +136,10 @@ async def test_empty_history_still_counts_fixed_system_context(
     )
 
     assert CONTEXT_USAGE_STATE_KEY == "context_usage"
-    assert snapshot.schema_version == 1
+    assert snapshot.schema_version == 2
+    assert snapshot.source == "estimate"
+    assert snapshot.estimated_tokens == snapshot.used_tokens
+    assert snapshot.measurement is None
     assert snapshot.system_context_tokens == len("fixed prompt")
     assert snapshot.tool_definition_tokens == 0
     assert snapshot.conversation_tokens == 0
@@ -288,6 +291,7 @@ async def test_overflow_clamps_only_remaining_capacity(monkeypatch) -> None:
 
     assert snapshot == ContextUsageSnapshot(
         used_tokens=120,
+        estimated_tokens=120,
         max_tokens=100,
         remaining_tokens=0,
         usage_ratio=1.2,

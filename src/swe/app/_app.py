@@ -1170,6 +1170,13 @@ async def lifespan(
 
     configure_cron_auth_repository(db_connection)
 
+    from .runner.async_compaction import (
+        configure_async_compaction,
+        stop_async_compaction,
+    )
+
+    configure_async_compaction(db_connection)
+
     from ..content.store import start_content_store, stop_content_store
 
     content_store = None
@@ -1235,12 +1242,15 @@ async def lifespan(
         from .conversation_storage.runtime import reset_runtime
 
         try:
-            await _shutdown_lifespan_resources(app, db_connection)
+            await stop_async_compaction()
         finally:
             try:
-                await stop_content_store(content_store)
+                await _shutdown_lifespan_resources(app, db_connection)
             finally:
-                reset_runtime()
+                try:
+                    await stop_content_store(content_store)
+                finally:
+                    reset_runtime()
 
 
 app = FastAPI(

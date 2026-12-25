@@ -2241,6 +2241,7 @@ async def _read_admitted_question(
         chat.user_id,
         state,
         message_id,
+        chat_id=chat.id,
     )
     if not isinstance(turn, dict) or turn.get("chat_id") != chat_id:
         return {"status": "unresolved"}
@@ -2304,6 +2305,7 @@ async def _read_admitted_question(
             chat.user_id,
             latest,
             message_id,
+            chat_id=chat.id,
         )
         != turn
     ):

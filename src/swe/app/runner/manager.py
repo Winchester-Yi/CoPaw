@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
+from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from collections.abc import Awaitable, Callable
@@ -545,16 +546,65 @@ class ChatManager:
         *,
         expected_chats=None,
     ) -> bool:
-        """Delete a chat spec.
+        """Delete Chat metadata and archive under the matching Session locks."""
+        async with AsyncExitStack() as locks:
+            if isinstance(self._archive_store, ConversationArchiveStore):
+                from .session import _session_write_scope, session_filename
 
-        Note: This only deletes the spec. Redis session state is NOT deleted.
+                sessions = (
+                    self._archive_store.path_for_root.parent / "sessions"
+                )
+                if sessions.is_dir():
+                    chats = [
+                        await self._repo.get_chat(chat_id)
+                        for chat_id in dict.fromkeys(chat_ids)
+                        if _is_valid_chat_id(chat_id)
+                        and self._archive_store.needs_compaction_delete_lock(
+                            chat_id
+                        )
+                    ]
+                    if expected_chats is not None:
+                        from ..conversation_storage.errors import ConflictError
 
-        Args:
-            chat_ids: List of chat IDs
+                        if any(
+                            chat is not None
+                            and expected_chats.get(chat.id) != chat
+                            for chat in chats
+                        ):
+                            raise ConflictError(
+                                "Chat changed since authorization"
+                            )
+                    paths = {
+                        sessions
+                        / session_filename(chat.session_id, chat.user_id)
+                        for chat in chats
+                        if chat is not None
+                    }
+                    # The Runner already takes the Session lock before later
+                    # Chat manager mutations. Use the same order for deletion.
+                    for path in sorted(paths):
+                        if path.is_file():
+                            try:
+                                await locks.enter_async_context(
+                                    _session_write_scope(
+                                        str(path),
+                                        timeout_seconds=5.0,
+                                    ),
+                                )
+                            except TimeoutError as exc:
+                                from ..conversation_storage.errors import (
+                                    ConflictError,
+                                )
 
-        Returns:
-            True if deleted, False if not found
-        """
+                                raise ConflictError(
+                                    "Chat is busy. Retry deletion after the current request finishes.",
+                                ) from exc
+            return await self._delete_chats_locked(
+                chat_ids,
+                expected_chats=expected_chats,
+            )
+
+    async def _delete_chats_locked(self, chat_ids, *, expected_chats):
         async with self._lock:
             if (
                 getattr(self._repo, "pending_resource_cleanup", None)

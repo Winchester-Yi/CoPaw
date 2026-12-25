@@ -2168,7 +2168,12 @@ class SWEAgent(ToolGuardMixin, ToolOutputBudgetMixin, ReActAgent):
         tool_choice: Literal["auto", "none", "required"] | None = None,
     ) -> Msg:
         """把 accepted plan 内部上下文只注入当前推理轮次。"""
-        with chat_capture_scope():
+        from .context_measurement import (
+            capture_provider_usage_anchor,
+            provider_usage_scope,
+        )
+
+        with chat_capture_scope(), provider_usage_scope(self):
             request_context = getattr(self, "_request_context", {}) or {}
             internal_msgs = _build_accepted_plan_tool_exchange(request_context)
             browser_msgs = await self._build_browser_page_reference_messages(
@@ -2177,6 +2182,7 @@ class SWEAgent(ToolGuardMixin, ToolOutputBudgetMixin, ReActAgent):
             )
             internal_msgs.extend(browser_msgs)
             if not internal_msgs:
+                await capture_provider_usage_anchor(self)
                 return await super()._reasoning(tool_choice=tool_choice)
 
             # 复用 AgentScope 的 HINT 标记，把内部上下文仅注入当前推理轮次，
@@ -2184,6 +2190,7 @@ class SWEAgent(ToolGuardMixin, ToolOutputBudgetMixin, ReActAgent):
             for internal_msg in internal_msgs:
                 await self.memory.add(internal_msg, marks=_MemoryMark.HINT)
             try:
+                await capture_provider_usage_anchor(self)
                 return await super()._reasoning(tool_choice=tool_choice)
             finally:
                 await self.memory.delete_by_mark(mark=_MemoryMark.HINT)

@@ -1,7 +1,7 @@
 import React from "react";
-import { render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { Form } from "antd";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
@@ -15,7 +15,32 @@ vi.mock("./SliderWithValue", () => ({
 
 import { ContextCompactCard } from "./ContextCompactCard";
 
+afterEach(cleanup);
+
 describe("ContextCompactCard", () => {
+  it("shows the prewarm switch below the main switch and toggles it", () => {
+    render(
+      <Form
+        initialValues={{ context_compact: { context_compact_enabled: true } }}
+      >
+        <ContextCompactCard maxInputLength={128_000} />
+      </Form>,
+    );
+
+    const [mainSwitch] = screen.getAllByRole("switch");
+    const prewarmSwitch = screen.getByRole("switch", {
+      name: "agentConfig.asyncCompactionEnabled",
+    });
+    expect(screen.getAllByRole("switch").slice(0, 2)).toEqual([
+      mainSwitch,
+      prewarmSwitch,
+    ]);
+    expect(prewarmSwitch).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(prewarmSwitch);
+    expect(prewarmSwitch).toHaveAttribute("aria-checked", "true");
+    expect(mainSwitch).toHaveAttribute("aria-checked", "true");
+  });
+
   it("shows the staged 65/5/80/90 controls", () => {
     render(
       <Form
