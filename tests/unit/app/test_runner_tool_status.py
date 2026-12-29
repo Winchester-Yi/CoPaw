@@ -281,12 +281,18 @@ def test_history_rebuild_uses_trusted_governance_marker() -> None:
     assert "tool_error" not in data
 
 
-def test_history_mcp_failure_json_string_preserves_detail_and_failure_summary() -> None:
+def test_history_mcp_failure_json_string_preserves_detail_and_failure_summary() -> (
+    None
+):
     output = json.dumps(
         {
             "isError": True,
             "error_type": "mcp_tool_error",
-            "content": [{"type": "text", "text": "remote MCP rejected call"}],
+            "partial_output": "streamed text",
+            "content": [
+                {"type": "text", "text": "remote MCP rejected call"},
+                {"type": "text", "text": "streamed text"},
+            ],
         },
     )
     messages = agentscope_msg_to_message(
@@ -306,8 +312,9 @@ def test_history_mcp_failure_json_string_preserves_detail_and_failure_summary() 
 
     data = messages[0].content[0].data
     assert data["tool_status"] == "failed"
-    assert data["tool_error"] == "remote MCP rejected call"
-    assert data["output"] == "remote MCP rejected call"
+    assert "remote MCP rejected call" in data["tool_error"]
+    assert data["partial_output"] == "streamed text"
+    assert data["output"] == "remote MCP rejected call\nstreamed text"
     assert data["output_summary"] == "工具执行失败"
 
 

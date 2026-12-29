@@ -309,9 +309,9 @@ async def _call_with_progress(
                 content["content"].append(
                     {"type": "text", "text": accumulated},
                 )
-                content.update(partial_output=accumulated, output=accumulated)
+                content["partial_output"] = accumulated
         elif transport == "streamable_http":
-            business_failure = _business_failure(as_content, accumulated)
+            business_failure = _business_failure(res.content, accumulated)
             if business_failure is not None:
                 content = business_failure
             elif accumulated:
@@ -335,14 +335,12 @@ async def _call_with_progress(
 
 
 def _business_failure(
-    content: list[dict[str, Any]],
+    content: list[ContentBlock],
     partial_output: str,
 ):
-    if not content or not isinstance(content[0], dict):
+    if not content or not isinstance(content[0], TextContent):
         return None
-    text = content[0].get("text")
-    if not isinstance(text, str):
-        return None
+    text = content[0].text
     try:
         envelope = json.loads(text)
     except ValueError:
@@ -358,19 +356,19 @@ def _business_failure(
         str(error_message or f"MCP tool returned {return_code}"),
     )
     extra_text = [
-        block["text"]
+        block.text
         for block in content[1:]
-        if isinstance(block, dict)
-        and block.get("type") == "text"
-        and isinstance(block.get("text"), str)
-        and block["text"]
+        if isinstance(block, TextContent) and block.text
     ]
     if extra_text:
         detail = _bounded_stream_output("\n\n".join([detail, *extra_text]))
-    partial = _bounded_stream_output(partial_output)
-    failure_content = [{"type": "text", "text": detail}]
-    if partial:
-        failure_content.append({"type": "text", "text": partial})
+    output = _bounded_stream_output(
+        partial_output + text + "".join(extra_text),
+    )
+    failure_content = [
+        {"type": "text", "text": detail},
+        {"type": "text", "text": output},
+    ]
     failure = build_structured_failure_output(
         error_type="mcp_business_error",
         detail=detail,
@@ -380,8 +378,8 @@ def _business_failure(
         status="failed",
         returnCode=return_code,
         errorMsg=detail,
-        partial_output=partial,
-        output=partial or detail,
+        partial_output=partial_output,
+        output=output,
     )
     return failure
 
@@ -403,7 +401,6 @@ def _stream_failure_response(
     failure.update(
         status="incomplete" if incomplete else "failed",
         partial_output=partial,
-        output=partial or detail,
     )
     return ToolResponse(content=failure, stream=True, is_last=True)
 

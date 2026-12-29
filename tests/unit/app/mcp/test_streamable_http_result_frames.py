@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from mcp.shared.message import SessionMessage
+from mcp.client.streamable_http import StreamableHTTPTransport
 from mcp.types import JSONRPCMessage
 
 from swe.app.mcp import streamable_http_frames
@@ -33,17 +34,16 @@ def _result_event(
     return f"{id_line}event: message\ndata: {json.dumps(message)}\n\n"
 
 
-def _request_context():
+def _request_context(progress_token: str | None = "scope@request"):
+    params = {"name": "demo", "arguments": {}}
+    if progress_token:
+        params["_meta"] = {"progressToken": progress_token}
     request = JSONRPCMessage.model_validate(
         {
             "jsonrpc": "2.0",
             "id": 9,
             "method": "tools/call",
-            "params": {
-                "name": "demo",
-                "arguments": {},
-                "_meta": {"progressToken": "scope@request"},
-            },
+            "params": params,
         },
     )
     return SimpleNamespace(
@@ -134,6 +134,29 @@ async def test_single_result_is_returned_without_live_delta():
 
 
 @pytest.mark.asyncio
+async def test_result_without_progress_token_includes_all_text():
+    context = _request_context(progress_token=None)
+    body = _result_event(9, "first ", "second\n") + _result_event(9, "最后")
+    response = httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content=body.encode(),
+    )
+
+    await StreamableHTTPTransport._handle_sse_response(
+        _Transport(),
+        response,
+        context,
+    )
+
+    messages = context.read_stream_writer.messages
+    assert len(messages) == 1
+    assert messages[0].message.root.result["content"] == [
+        {"type": "text", "text": "first second\n最后"},
+    ]
+
+
+@pytest.mark.asyncio
 async def test_empty_stream_returns_incomplete_error():
     context = _request_context()
     response = httpx.Response(
@@ -158,6 +181,7 @@ async def test_empty_stream_returns_incomplete_error():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("progress_token", ["scope@request", None])
 @pytest.mark.parametrize(
     "terminal_payload",
     [
@@ -167,6 +191,7 @@ async def test_empty_stream_returns_incomplete_error():
 )
 async def test_explicit_error_ends_stream_after_emitting_partial(
     terminal_payload,
+    progress_token,
 ):
     context = _request_context()
     terminal = {"jsonrpc": "2.0", "id": 9, **terminal_payload}
@@ -186,13 +211,24 @@ async def test_explicit_error_ends_stream_after_emitting_partial(
         response,
         context,
         9,
-        "scope@request",
+        progress_token,
     )
 
     messages = context.read_stream_writer.messages
-    assert messages[1].message.root.params["message"] == (
-        _OUTPUT_PROGRESS_PREFIX + "partial "
-    )
+    if progress_token:
+        assert messages[1].message.root.params["message"] == (
+            _OUTPUT_PROGRESS_PREFIX + "partial "
+        )
+    elif "error" in terminal_payload:
+        terminal["error"] = {
+            **terminal["error"],
+            "data": {"partial_output": "partial "},
+        }
+    else:
+        terminal["result"] = {
+            **terminal["result"],
+            "content": [{"type": "text", "text": "partial "}],
+        }
     assert (
         messages[-1].message.root
         == JSONRPCMessage.model_validate(terminal).root

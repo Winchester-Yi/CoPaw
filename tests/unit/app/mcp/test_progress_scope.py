@@ -64,8 +64,10 @@ async def test_patched_mcp_call_namespaces_progress_tokens_by_scope(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("partial", ["", "partial "])
 async def test_call_with_progress_wraps_mcp_error_as_structured_failure(
     monkeypatch: pytest.MonkeyPatch,
+    partial: str,
 ) -> None:
     from mcp.types import TextContent
 
@@ -79,8 +81,8 @@ async def test_call_with_progress_wraps_mcp_error_as_structured_failure(
                 isError=True,
             ),
         )
-        if _queue is None:
-            yield None
+        if partial:
+            yield {"mcp_output": partial}
 
     monkeypatch.setattr(app_mcp, "_drain_progress", _fake_drain_progress)
     monkeypatch.setattr(
@@ -102,6 +104,7 @@ async def test_call_with_progress_wraps_mcp_error_as_structured_failure(
         watchdog_cb=None,
         progress_queue=asyncio.Queue(),
         wrap_tool_result=True,
+        transport="streamable_http",
     ):
         chunks.append(chunk)
 
@@ -109,6 +112,10 @@ async def test_call_with_progress_wraps_mcp_error_as_structured_failure(
     assert chunks[0].content["isError"] is True
     assert chunks[0].content["error_type"] == "mcp_tool_error"
     assert chunks[0].content["content"][0]["text"] == "permission denied"
+    assert "output" not in chunks[0].content
+    if partial:
+        assert chunks[0].content["partial_output"] == partial
+        assert chunks[0].content["content"][1]["text"] == partial
 
 
 @pytest.mark.asyncio
@@ -117,18 +124,16 @@ async def test_streamable_http_business_failure_keeps_error_and_partial_output(
 ) -> None:
     from mcp.types import TextContent
 
+    terminal_text = json.dumps(
+        {
+            "returnCode": "ERR001",
+            "errorMsg": "upstream rejected the request",
+            "data": {"output": "server detail", "sessionId": "session-x"},
+        },
+    )
     result = SimpleNamespace(
         content=[
-            TextContent(
-                type="text",
-                text=json.dumps(
-                    {
-                        "returnCode": "ERR001",
-                        "errorMsg": "upstream rejected the request",
-                        "data": {"output": "server detail"},
-                    },
-                ),
-            ),
+            TextContent(type="text", text=terminal_text),
             TextContent(type="text", text="server diagnostic"),
         ],
         meta={"source": "test"},
@@ -171,12 +176,14 @@ async def test_streamable_http_business_failure_keeps_error_and_partial_output(
         "upstream rejected the request\n\nserver diagnostic"
     )
     assert chunks[0].content["partial_output"] == "partial "
+    expected_output = "partial " + terminal_text + "server diagnostic"
+    assert chunks[0].content["output"] == expected_output
     assert chunks[0].content["content"] == [
         {
             "type": "text",
             "text": "upstream rejected the request\n\nserver diagnostic",
         },
-        {"type": "text", "text": "partial "},
+        {"type": "text", "text": expected_output},
     ]
 
 
@@ -375,19 +382,21 @@ async def test_streamable_http_non_streaming_tool_keeps_business_envelope(
 
 
 def test_business_failure_bounds_server_error_detail(monkeypatch):
+    from mcp.types import TextContent
+
     monkeypatch.setattr(app_mcp, "_stream_output_budget", lambda: 512)
     failure = app_mcp._business_failure(
         [
-            {
-                "type": "text",
-                "text": json.dumps(
+            TextContent(
+                type="text",
+                text=json.dumps(
                     {
                         "returnCode": "ERR001",
                         "errorMsg": "reason " + "x" * 60000,
                         "data": {},
                     },
                 ),
-            },
+            ),
         ],
         "",
     )
@@ -453,6 +462,7 @@ async def test_stream_error_sends_partial_and_reason_to_model(
     assert len(chunks) == 1
     assert chunks[0].content["status"] == status
     assert chunks[0].content["error_type"] == error_type
+    assert "output" not in chunks[0].content
     assert chunks[0].content["content"] == [
         {"type": "text", "text": detail},
         {"type": "text", "text": "partial response"},

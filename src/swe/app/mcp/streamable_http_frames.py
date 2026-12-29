@@ -16,7 +16,11 @@ from mcp.client.streamable_http import (
     StreamableHTTPTransport,
 )
 from mcp.shared.message import SessionMessage
-from mcp.types import JSONRPCError, JSONRPCMessage
+from mcp.types import JSONRPCError, JSONRPCMessage, JSONRPCResponse
+
+from ...config.context import get_current_recent_max_bytes
+from ...tool_output_budget import DEFAULT_MAX_BYTES
+from ..runner.tool_output_frames import normalize_tool_output
 
 logger = logging.getLogger(__name__)
 
@@ -43,19 +47,57 @@ def _tool_request_details(ctx: Any) -> tuple[Any, str | None] | None:
     return request.id, meta.get("progressToken")
 
 
-def _result_output(message: JSONRPCMessage) -> str | None:
-    result = getattr(message.root, "result", None)
-    if not isinstance(result, dict):
-        return None
-    content = result.get("content")
-    if not isinstance(content, list) or not content:
-        return None
-    return "".join(
-        block["text"]
-        for block in content
-        if isinstance(block, dict)
+def _is_text_block(block: Any) -> bool:
+    return (
+        isinstance(block, dict)
         and block.get("type") == "text"
         and isinstance(block.get("text"), str)
+    )
+
+
+def _result_output(message: JSONRPCMessage) -> str:
+    root = message.root
+    if not isinstance(root, JSONRPCResponse):
+        return ""
+    content = root.result.get("content")
+    if not isinstance(content, list):
+        return ""
+    return "".join(block["text"] for block in content if _is_text_block(block))
+
+
+def _with_stream_output(
+    message: JSONRPCMessage,
+    partial: str,
+) -> SessionMessage:
+    root = message.root
+    if partial and isinstance(root, JSONRPCResponse):
+        content = root.result.get("content")
+        if not isinstance(content, list):
+            return SessionMessage(message)
+        text = _bound_stream_output(partial + _result_output(message))
+        blocks = [block for block in content if not _is_text_block(block)]
+        first_text = next(
+            (
+                index
+                for index, block in enumerate(content)
+                if _is_text_block(block)
+            ),
+            0,
+        )
+        blocks.insert(first_text, {"type": "text", "text": text})
+        root.result["content"] = blocks
+    elif partial and isinstance(root, JSONRPCError):
+        upstream_data = root.error.data
+        root.error.data = {"partial_output": partial}
+        if upstream_data is not None:
+            root.error.data["upstream_data"] = upstream_data
+    return SessionMessage(message)
+
+
+def _bound_stream_output(text: str) -> str:
+    return normalize_tool_output(
+        text,
+        max_bytes=get_current_recent_max_bytes() or DEFAULT_MAX_BYTES,
     )
 
 
@@ -88,31 +130,17 @@ def _result_keepalive_notification(progress_token: str) -> SessionMessage:
     return _progress_notification(progress_token, _RESULT_KEEPALIVE_PREFIX)
 
 
-def _incomplete_response(request_id: Any) -> SessionMessage:
-    return SessionMessage(
-        JSONRPCMessage(
-            JSONRPCError(
-                jsonrpc="2.0",
-                id=request_id,
-                error={
-                    "code": INCOMPLETE_STREAM_ERROR_CODE,
-                    "message": "MCP stream ended before its final result",
-                },
-            ),
+def _incomplete_response(request_id: Any) -> JSONRPCMessage:
+    return JSONRPCMessage(
+        JSONRPCError(
+            jsonrpc="2.0",
+            id=request_id,
+            error={
+                "code": INCOMPLETE_STREAM_ERROR_CODE,
+                "message": "MCP stream ended before its final result",
+            },
         ),
     )
-
-
-async def _send_nonterminal_result(
-    result: JSONRPCMessage,
-    progress_token: str | None,
-    read_stream_writer: Any,
-) -> None:
-    output = _result_output(result)
-    if output and progress_token:
-        await read_stream_writer.send(
-            _output_notification(progress_token, output),
-        )
 
 
 async def _send_result_keepalive(
@@ -140,6 +168,21 @@ async def _handle_tool_call_sse_response(
     attempts = 0
     interrupted = False
     first_attempt = True
+    partial = ""
+
+    async def flush_pending_result() -> None:
+        nonlocal pending_result, partial
+        if pending_result is None:
+            return
+        output = _result_output(pending_result)
+        pending_result = None
+        if output:
+            if progress_token:
+                await ctx.read_stream_writer.send(
+                    _output_notification(progress_token, output),
+                )
+            else:
+                partial = _bound_stream_output(partial + output)
 
     async def consume(current_response: Any) -> bool:
         nonlocal last_event_id, retry_interval_ms, pending_result
@@ -149,13 +192,7 @@ async def _handle_tool_call_sse_response(
             event_retry = getattr(event, "retry", None)
             if event_retry is not None:
                 retry_interval_ms = event_retry
-            if pending_result is not None:
-                await _send_nonterminal_result(
-                    pending_result,
-                    progress_token,
-                    ctx.read_stream_writer,
-                )
-                pending_result = None
+            await flush_pending_result()
 
             if event.event != "message" or not event.data:
                 callback = getattr(
@@ -188,7 +225,9 @@ async def _handle_tool_call_sse_response(
                     isinstance(root, JSONRPCError)
                     or result.get("isError") is True
                 ):
-                    await ctx.read_stream_writer.send(SessionMessage(message))
+                    await ctx.read_stream_writer.send(
+                        _with_stream_output(message, partial),
+                    )
                     await current_response.aclose()
                     return True
                 pending_result = message
@@ -260,17 +299,10 @@ async def _handle_tool_call_sse_response(
                 break
             continue
 
-    if interrupted and pending_result is not None:
-        await _send_nonterminal_result(
-            pending_result,
-            progress_token,
-            ctx.read_stream_writer,
-        )
-        pending_result = None
-    if pending_result is not None:
-        await ctx.read_stream_writer.send(SessionMessage(pending_result))
-    else:
-        await ctx.read_stream_writer.send(_incomplete_response(request_id))
+    if interrupted:
+        await flush_pending_result()
+    terminal = pending_result or _incomplete_response(request_id)
+    await ctx.read_stream_writer.send(_with_stream_output(terminal, partial))
     await response.aclose()
 
 
