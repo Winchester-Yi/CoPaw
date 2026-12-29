@@ -1,67 +1,34 @@
 # -*- coding: utf-8 -*-
-"""Provider usage anchor calibration for context occupancy."""
+"""Provider-reported usage tracking for context occupancy and compaction."""
 
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from swe.agents.context_measurement import (
-    calibrated_context_tokens,
-    capture_provider_usage_anchor,
+    clear_provider_usage_measurement,
+    compute_context_tokens,
+    get_measured_context_tokens,
+    get_provider_usage_measurement,
     notify_provider_usage,
     provider_usage_scope,
+    restore_provider_usage_measurement,
+    suppress_provider_usage,
 )
-from swe.app.runner.context_usage import (
-    capture_context_usage,
-    estimate_context_usage_parts,
-)
-
-
-class _Message:
-    def __init__(self, message_id: str, content: str) -> None:
-        self.id = message_id
-        self.content = content
-
-    def to_dict(self) -> dict:
-        return {
-            "id": self.id,
-            "role": "user",
-            "name": "user",
-            "content": self.content,
-        }
-
-
-class _Memory:
-    def __init__(self, messages: list[_Message]) -> None:
-        self.live = list(messages)
-        self.summary = ""
-
-    async def get_memory(self, *, prepend_summary: bool = True) -> list[_Message]:
-        return list(self.live)
-
-    def get_compressed_summary(self) -> str:
-        return self.summary
-
-
-class _Toolkit:
-    def get_json_schemas(self) -> list[dict]:
-        return []
+from swe.app.runner.context_usage import capture_context_usage
+from swe.token_usage import model_wrapper
 
 
 class _Agent:
-    def __init__(self, messages: list[_Message]) -> None:
-        self.sys_prompt = "sys"
-        self.toolkit = _Toolkit()
-        self.memory = _Memory(messages)
+    def __init__(self, *, max_input_length: int = 1000) -> None:
         self._resolved_model_slot = {"provider_id": "p", "model": "m"}
         self._agent_config = SimpleNamespace(
             running=SimpleNamespace(
-                max_input_length=1000,
+                max_input_length=max_input_length,
                 context_compact=SimpleNamespace(
-                    provider_usage_enabled=True,
                     lightweight_governance_ratio=0.65,
                     memory_compact_ratio=0.80,
                     emergency_compact_ratio=0.90,
@@ -69,186 +36,170 @@ class _Agent:
             ),
         )
 
-    def state_dict(self) -> dict:
-        return {
-            "memory": {
-                "content": [[message.to_dict(), []] for message in self.memory.live],
-            },
-        }
 
-
-class _CountingCounter:
-    def __init__(self) -> None:
-        self.calls: list[dict] = []
-
-    async def count(
-        self,
-        messages: list[dict],
-        tools: list[dict] | None = None,
-        text: str | None = None,
-        **kwargs,
-    ) -> int:
-        self.calls.append(
-            {"messages": messages, "tools": tools, "text": text},
+def test_compute_context_tokens_uses_total_and_deducts_reasoning() -> None:
+    assert (
+        compute_context_tokens(
+            prompt_tokens=600,
+            completion_tokens=200,
+            total_tokens=800,
+            reasoning_tokens=None,
         )
-        total = 0
-        if text is not None:
-            total += len(text)
-        total += sum(
-            len(json.dumps(message, sort_keys=True)) for message in messages
-        )
-        if tools is not None:
-            total += len(json.dumps(tools, sort_keys=True))
-        return total
-
-
-@pytest.fixture
-def counter(monkeypatch) -> _CountingCounter:
-    value = _CountingCounter()
-    monkeypatch.setattr(
-        "swe.app.runner.context_usage.get_swe_token_counter",
-        lambda _config: value,
+        == 800
     )
-    return value
+    assert (
+        compute_context_tokens(
+            prompt_tokens=600,
+            completion_tokens=200,
+            total_tokens=800,
+            reasoning_tokens=150,
+        )
+        == 650
+    )
+    # Never falls below prompt_tokens even if reasoning_tokens equals completion.
+    assert (
+        compute_context_tokens(
+            prompt_tokens=600,
+            completion_tokens=200,
+            total_tokens=800,
+            reasoning_tokens=200,
+        )
+        == 600
+    )
 
 
 @pytest.mark.asyncio
-async def test_provider_usage_anchor_calibrates_with_estimate_delta(counter):
-    agent = _Agent([_Message("m1", "first")])
-    await capture_provider_usage_anchor(agent)
-    anchor = agent._provider_usage_pending_anchor
-    assert isinstance(anchor, dict)
-    assert anchor["model_key"] == "p/m"
-    assert anchor["message_count"] == 1
-    estimated_at_call = anchor["estimated_at_call"]
+async def test_provider_usage_captured_directly_without_local_estimation() -> (
+    None
+):
+    agent = _Agent(max_input_length=1000)
+    assert get_measured_context_tokens(agent) is None
+    assert await capture_context_usage(agent) is None
 
     usage = SimpleNamespace(
-        input_tokens=333,
-        output_tokens=3,
+        input_tokens=600,
+        output_tokens=200,
         metadata={
-            "total_tokens": 336,
-            "prompt_tokens_details": {"cached_tokens": 0},
-            "completion_tokens_details": {"reasoning_tokens": 2},
+            "total_tokens": 800,
+            "prompt_tokens_details": {"cached_tokens": 120},
+            "completion_tokens_details": {"reasoning_tokens": 50},
         },
     )
     with provider_usage_scope(agent):
         notify_provider_usage(usage)
-    measurement = agent._provider_usage_measurement
-    assert measurement["prompt_tokens"] == 333
-    assert measurement["completion_tokens"] == 3
-    assert measurement["total_tokens"] == 336
-    assert measurement["cached_tokens"] == 0
-    assert measurement["reasoning_tokens"] == 2
-    assert measurement["estimated_at_call"] == estimated_at_call
 
-    agent.memory.live.append(_Message("m2", "appended"))
-    estimate_now = (
-        await estimate_context_usage_parts(agent, agent.state_dict())
-    )["used_tokens"]
-    assert estimate_now > estimated_at_call
-    calibrated = await calibrated_context_tokens(agent, estimate_now)
-    assert calibrated == max(
-        estimate_now,
-        333 + max(0, estimate_now - estimated_at_call),
+    raw_measurement = get_provider_usage_measurement(agent)
+    assert isinstance(raw_measurement, dict)
+    measurement = dict(raw_measurement)
+    assert measurement["prompt_tokens"] == 600
+    assert measurement["completion_tokens"] == 200
+    assert measurement["total_tokens"] == 800
+    assert measurement["reasoning_tokens"] == 50
+    assert measurement["context_tokens"] == 750
+    assert get_measured_context_tokens(agent) == 750
+
+    snapshot = await capture_context_usage(agent)
+    assert snapshot is not None
+    assert snapshot.schema_version == 3
+    assert snapshot.used_tokens == 750
+    assert snapshot.remaining_tokens == 250
+    assert snapshot.usage_ratio == pytest.approx(0.75)
+    assert snapshot.status == "governance"
+    assert snapshot.measurement["prompt_tokens"] == 600
+    assert snapshot.measurement["total_tokens"] == 800
+    assert snapshot.measurement["context_tokens"] == 750
+    dumped = snapshot.model_dump()
+    assert "source" not in dumped
+    assert "estimated" not in dumped
+    assert "estimated_tokens" not in dumped
+    assert "system_context_tokens" not in dumped
+    assert "tool_definition_tokens" not in dumped
+    assert "conversation_tokens" not in dumped
+
+
+@pytest.mark.asyncio
+async def test_provider_usage_restores_across_turns_and_clears() -> None:
+    turn1_agent = _Agent(max_input_length=1000)
+    with provider_usage_scope(turn1_agent):
+        notify_provider_usage(
+            SimpleNamespace(
+                input_tokens=700,
+                output_tokens=100,
+                metadata=None,
+            ),
+        )
+    persisted = (await capture_context_usage(turn1_agent)).model_dump(
+        mode="json",
     )
 
-    snapshot = await capture_context_usage(agent, agent.state_dict())
-    assert snapshot.used_tokens == calibrated
-    assert snapshot.source == "provider_calibrated"
-    assert snapshot.estimated_tokens == estimate_now
-    assert snapshot.measurement["prompt_tokens"] == 333
-    assert snapshot.measurement["anchor_applied"] is True
-    assert snapshot.estimated is True
+    turn2_agent = _Agent(max_input_length=1000)
+    assert get_measured_context_tokens(turn2_agent) is None
+    restore_provider_usage_measurement(turn2_agent, persisted)
+    assert get_measured_context_tokens(turn2_agent) == 800
+
+    clear_provider_usage_measurement(turn2_agent)
+    assert get_measured_context_tokens(turn2_agent) is None
 
 
-@pytest.mark.asyncio
-async def test_provider_usage_anchor_invalidates_on_model_prefix_or_summary_change(
-    counter,
-):
-    agent = _Agent([_Message("m1", "first")])
-    await capture_provider_usage_anchor(agent)
-    with provider_usage_scope(agent):
-        notify_provider_usage(
-            SimpleNamespace(input_tokens=333, output_tokens=3, metadata=None),
-        )
-    estimate = (await estimate_context_usage_parts(agent, agent.state_dict()))[
-        "used_tokens"
-    ]
-    assert await calibrated_context_tokens(agent, estimate) is not None
-
-    agent._resolved_model_slot = {"provider_id": "p", "model": "other"}
-    assert await calibrated_context_tokens(agent, estimate) is None
-    agent._resolved_model_slot = {"provider_id": "p", "model": "m"}
-
-    agent.memory.live[0].content = "rewritten"
-    assert await calibrated_context_tokens(agent, estimate) is None
-    agent.memory.live[0].content = "first"
-
-    agent.memory.summary = "changed"
-    assert await calibrated_context_tokens(agent, estimate) is None
-
-
-@pytest.mark.asyncio
-async def test_anchor_can_grow_with_new_messages_but_not_shrink(counter):
-    agent = _Agent([_Message("m1", "first")])
-    await capture_provider_usage_anchor(agent)
-    with provider_usage_scope(agent):
-        notify_provider_usage(
-            SimpleNamespace(input_tokens=333, output_tokens=3, metadata=None),
-        )
-    estimate = (await estimate_context_usage_parts(agent, agent.state_dict()))[
-        "used_tokens"
-    ]
-    # The provider measurement is a floor; it never lowers the projection.
-    shrunk = estimate - 100
-    assert await calibrated_context_tokens(agent, shrunk) == max(
-        shrunk,
-        333,
-    )
-
-
-@pytest.mark.asyncio
-async def test_calibration_is_disabled_by_switch_but_measurement_is_recorded(
-    counter,
-):
-    agent = _Agent([_Message("m1", "first")])
-    await capture_provider_usage_anchor(agent)
-    with provider_usage_scope(agent):
-        notify_provider_usage(
-            SimpleNamespace(input_tokens=333, output_tokens=3, metadata=None),
-        )
-    agent._agent_config.running.context_compact.provider_usage_enabled = False
-    estimate = (await estimate_context_usage_parts(agent, agent.state_dict()))[
-        "used_tokens"
-    ]
-    assert await calibrated_context_tokens(agent, estimate) is None
-    snapshot = await capture_context_usage(agent, agent.state_dict())
-    assert snapshot.used_tokens == estimate
-    assert snapshot.source == "estimate"
-    assert snapshot.measurement["prompt_tokens"] == 333
-    assert snapshot.measurement["anchor_applied"] is False
-
-
-@pytest.mark.asyncio
-async def test_provider_usage_outside_main_scope_is_ignored(counter):
-    agent = _Agent([_Message("m1", "first")])
-    await capture_provider_usage_anchor(agent)
+def test_provider_usage_outside_main_scope_and_suppressed_is_ignored() -> None:
+    agent = _Agent()
     notify_provider_usage(
         SimpleNamespace(input_tokens=333, output_tokens=3, metadata=None),
     )
-    assert not hasattr(agent, "_provider_usage_measurement")
+    assert get_measured_context_tokens(agent) is None
+
+    with provider_usage_scope(agent):
+        notify_provider_usage(
+            SimpleNamespace(input_tokens=400, output_tokens=50, metadata=None),
+        )
+        with suppress_provider_usage():
+            notify_provider_usage(
+                SimpleNamespace(
+                    input_tokens=999,
+                    output_tokens=1,
+                    metadata=None,
+                ),
+            )
+    assert get_measured_context_tokens(agent) == 450
 
 
 @pytest.mark.asyncio
-async def test_legacy_projected_tokens_include_tool_definitions(counter):
-    from swe.agents.hooks.memory_compaction import MemoryCompactionHook
-
-    tools = [{"name": "tool"}]
-    value = await MemoryCompactionHook._count_projected_tokens(
-        counter,
-        [],
-        "sys",
-        tools,
+async def test_stream_wrapper_only_records_same_attempt_usage(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        model_wrapper,
+        "get_token_usage_manager",
+        lambda: SimpleNamespace(record=AsyncMock()),
     )
-    assert any(call["tools"] == tools for call in counter.calls)
-    assert value > len("sys")
+    agent = _Agent()
+
+    async def empty_usage_stream():
+        yield SimpleNamespace(content="hi", usage=None)
+
+    model = AsyncMock(
+        return_value=empty_usage_stream(),
+        model_name="m",
+        stream=True,
+        _last_usage=SimpleNamespace(input_tokens=999, output_tokens=1),
+    )
+    wrapper = model_wrapper.TokenRecordingModelWrapper("p", model)
+    with provider_usage_scope(agent):
+        stream = await wrapper([{"role": "user", "content": "hi"}])
+        async for _ in stream:
+            pass
+    # Stale _last_usage from an earlier call must NOT pollute context usage.
+    assert get_measured_context_tokens(agent) is None
+
+    async def valid_usage_stream():
+        yield SimpleNamespace(
+            content="ok",
+            usage=SimpleNamespace(input_tokens=200, output_tokens=50),
+        )
+
+    model.return_value = valid_usage_stream()
+    with provider_usage_scope(agent):
+        stream = await wrapper([{"role": "user", "content": "hi"}])
+        async for _ in stream:
+            pass
+    assert get_measured_context_tokens(agent) == 250

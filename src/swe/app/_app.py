@@ -1170,12 +1170,25 @@ async def lifespan(
 
     configure_cron_auth_repository(db_connection)
 
+    from .conversation_storage.chunk_metadata_store import (
+        configure_chunk_metadata_store,
+        reset_chunk_metadata_store,
+    )
+
+    chunk_metadata_store = configure_chunk_metadata_store(db_connection)
+    if chunk_metadata_store is not None and getattr(
+        db_connection,
+        "is_connected",
+        False,
+    ):
+        await chunk_metadata_store.ensure_schema()
+
     from .runner.async_compaction import (
         configure_async_compaction,
         stop_async_compaction,
     )
 
-    configure_async_compaction(db_connection)
+    configure_async_compaction()
 
     from ..content.store import start_content_store, stop_content_store
 
@@ -1250,6 +1263,7 @@ async def lifespan(
                 try:
                     await stop_content_store(content_store)
                 finally:
+                    reset_chunk_metadata_store()
                     reset_runtime()
 
 

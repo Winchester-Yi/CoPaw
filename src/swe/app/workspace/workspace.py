@@ -18,6 +18,7 @@ from typing import Optional
 
 from .service_manager import ServiceDescriptor, ServiceManager
 from .service_factories import (
+    bind_runner_memory,
     create_chat_service,
     create_channel_service,
     create_agent_config_watcher,
@@ -349,11 +350,7 @@ class Workspace:
                     "agent_id": ws.agent_id,
                     "tenant_id": ws.tenant_id,
                 },
-                post_init=lambda ws, mm: setattr(
-                    ws._service_manager.services["runner"],
-                    "memory_manager",
-                    mm,
-                ),
+                post_init=bind_runner_memory,
                 start_method="start",
                 stop_method="close",
                 reusable=True,

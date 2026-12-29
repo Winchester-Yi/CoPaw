@@ -216,3 +216,8 @@ async def clear_tenant_chat_metadata(tenant_id: str, source_id: str) -> None:
                 f"DELETE FROM {table} WHERE " + SOURCE_PREDICATE,
                 scope.sql_values[:3],
             )
+    from .chunk_metadata_store import get_chunk_metadata_store
+
+    chunk_store = get_chunk_metadata_store()
+    if chunk_store is not None:
+        await chunk_store.clear_tenant_metadata(*scope.sql_values[:3])

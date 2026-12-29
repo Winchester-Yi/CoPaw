@@ -384,6 +384,12 @@ async def test_emergency_degradation_remeasures_then_retries_reme_once(
         formatter=object(),
         print=AsyncMock(),
         _request_context={"chat_id": "chat-1"},
+        _provider_usage_measurement={
+            "prompt_tokens": 90,
+            "completion_tokens": 0,
+            "total_tokens": 90,
+            "context_tokens": 90,
+        },
     )
 
     await MemoryCompactionHook(manager)(agent, {})
@@ -393,7 +399,7 @@ async def test_emergency_degradation_remeasures_then_retries_reme_once(
         messages=[message],
         memory=memory,
     )
-    assert token_counter.count.await_count == 5
+    assert token_counter.count.await_count == 0
     manager.compact_memory.assert_awaited_once()
 
 

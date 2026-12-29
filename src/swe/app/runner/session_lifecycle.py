@@ -356,6 +356,16 @@ async def restore_session_state(
         agent_state = state.get("agent") if isinstance(state, dict) else None
         if isinstance(agent_state, dict):
             agent.load_state_dict(_normalize_state_for_load(agent_state))
+        if isinstance(state, dict):
+            from ...agents.context_measurement import (
+                restore_provider_usage_measurement,
+            )
+            from .context_usage import CONTEXT_USAGE_STATE_KEY
+
+            restore_provider_usage_measurement(
+                agent,
+                state.get(CONTEXT_USAGE_STATE_KEY),
+            )
         return
     try:
         await owner.session.load_session_state(
@@ -363,6 +373,28 @@ async def restore_session_state(
             user_id=storage_user_id,
             agent=agent,
         )
+        getter = getattr(
+            owner.session,
+            "get_persisted_session_state_dict",
+            None,
+        )
+        if callable(getter):
+            persisted = await getter(
+                storage_session_id,
+                user_id=storage_user_id,
+                allow_not_exist=True,
+                hydrate_chunks=False,
+            )
+            if isinstance(persisted, dict):
+                from ...agents.context_measurement import (
+                    restore_provider_usage_measurement,
+                )
+                from .context_usage import CONTEXT_USAGE_STATE_KEY
+
+                restore_provider_usage_measurement(
+                    agent,
+                    persisted.get(CONTEXT_USAGE_STATE_KEY),
+                )
     except KeyError as exc:
         logger.warning(
             "load_session_state skipped (state schema mismatch): %s; "

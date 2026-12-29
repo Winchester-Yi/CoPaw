@@ -405,18 +405,17 @@ async def test_delete_only_waits_for_sessions_with_compaction_artifacts(
     path.parent.mkdir()
     path.write_text("{}", encoding="utf-8")
     if has_candidate:
-        candidates = (
-            archive.path_for(chat.id) / "async-compaction-v1" / "candidates"
-        )
-        candidates.mkdir(parents=True)
-        (candidates / "ready.json").write_text("{}", encoding="utf-8")
+        intent_dir = archive.path_for(chat.id) / "async-compaction-v1"
+        intent_dir.mkdir(parents=True)
+        (intent_dir / "install-intent.json").write_text("{}", encoding="utf-8")
 
     waits = []
 
     @asynccontextmanager
-    async def busy(path, *, timeout_seconds=None):
+    async def busy(path, *, timeout_seconds=None, archive_scope=None):
         waits.append(path)
-        raise TimeoutError("Session lock busy")
+        if timeout_seconds != -1:
+            raise TimeoutError("Session lock busy")
         yield  # this context manager never acquires the simulated lock
 
     monkeypatch.setattr(session, "_session_write_scope", busy)

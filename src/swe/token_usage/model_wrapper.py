@@ -33,38 +33,35 @@ class TokenRecordingModelWrapper(ChatModelBase):
     def stream(self, value: bool) -> None:
         self._model.stream = value
 
-    def _extract_usage(self, result: ChatResponse) -> ChatUsage | None:
-        """Extract usage from result using same logic as old version.
-
-        Args:
-            result: Model response
-
-        Returns:
-            ChatUsage or None
-        """
-        usage = None
-
-        # 1. Check result.metadata.usage
+    def _extract_response_usage(
+        self,
+        result: ChatResponse,
+    ) -> ChatUsage | None:
+        """Extract same-attempt usage directly from one response object."""
         metadata = getattr(result, "metadata", None)
         if metadata and isinstance(metadata, dict):
             usage = metadata.get("usage")
+            if usage is not None:
+                return usage
 
-        # 2. Check result.usage directly
-        if usage is None:
-            usage = getattr(result, "usage", None)
+        usage = getattr(result, "usage", None)
+        if usage is not None:
+            return usage
 
-        # 3. Try to get from raw response
-        if usage is None:
-            raw = getattr(result, "raw", None)
-            if raw:
-                usage = getattr(raw, "usage", None)
-                if usage is None and isinstance(raw, dict):
-                    usage = raw.get("usage")
+        raw = getattr(result, "raw", None)
+        if raw:
+            usage = getattr(raw, "usage", None)
+            if usage is None and isinstance(raw, dict):
+                usage = raw.get("usage")
+            if usage is not None:
+                return usage
+        return None
 
-        # 4. Try to get from model's _last_usage (fallback)
+    def _extract_usage(self, result: ChatResponse) -> ChatUsage | None:
+        """Extract usage from result, falling back to model's _last_usage."""
+        usage = self._extract_response_usage(result)
         if usage is None:
             usage = getattr(self._model, "_last_usage", None)
-
         return usage
 
     async def _record_usage(self, usage: ChatUsage | None) -> None:
@@ -80,9 +77,6 @@ class TokenRecordingModelWrapper(ChatModelBase):
                 completion_tokens=ct,
                 at_date=date.today(),
             )
-        from ..agents.context_measurement import notify_provider_usage
-
-        notify_provider_usage(usage)
 
     async def __call__(
         self,
@@ -103,9 +97,14 @@ class TokenRecordingModelWrapper(ChatModelBase):
         if isinstance(result, AsyncGenerator):
             return CloseAwareStream(self._wrap_stream(result), result.aclose)
 
-        # Extract usage using same logic as old version
-        usage = self._extract_usage(result)
-        await self._record_usage(usage)
+        # Only same-attempt response usage feeds context measurement (never
+        # stale _last_usage from an earlier call).
+        response_usage = self._extract_response_usage(result)
+        if response_usage is not None:
+            from ..agents.context_measurement import notify_provider_usage
+
+            notify_provider_usage(response_usage)
+        await self._record_usage(self._extract_usage(result))
         return result
 
     async def _wrap_stream(
@@ -119,8 +118,13 @@ class TokenRecordingModelWrapper(ChatModelBase):
                     last_usage = chunk.usage
                 yield chunk
 
-        # Try model's _last_usage if no usage from stream
-        if last_usage is None:
+        # Stream completed normally: notify context measurement only when this
+        # attempt itself emitted usage.
+        if last_usage is not None:
+            from ..agents.context_measurement import notify_provider_usage
+
+            notify_provider_usage(last_usage)
+        else:
             last_usage = getattr(self._model, "_last_usage", None)
 
         await self._record_usage(last_usage)

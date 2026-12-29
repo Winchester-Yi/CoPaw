@@ -6,19 +6,15 @@ import type { ContextUsageSnapshot } from "@/api/types/contextUsage";
 
 const availableSnapshot: ContextUsageSnapshot = {
   available: true,
-  schema_version: 1,
+  schema_version: 3,
   used_tokens: 266_000,
   max_tokens: 1_000_000,
   remaining_tokens: 734_000,
   usage_ratio: 0.266,
-  system_context_tokens: 18_700,
-  tool_definition_tokens: 240,
-  conversation_tokens: 247_060,
-  governance_threshold_ratio: 0.5,
-  active_threshold_ratio: 0.7,
+  governance_threshold_ratio: 0.65,
+  active_threshold_ratio: 0.8,
   emergency_threshold_ratio: 0.9,
   status: "normal",
-  estimated: true,
   stale: false,
   as_of: "2026-09-02T08:00:00Z",
 };
@@ -59,7 +55,7 @@ describe("ContextUsageIndicator", () => {
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
 
-  it("shows estimated totals, progress semantics, and all three categories", async () => {
+  it("shows model-reported totals and remaining capacity without source labels or local categories", async () => {
     render(
       <ContextUsageIndicator
         snapshot={availableSnapshot}
@@ -80,17 +76,13 @@ describe("ContextUsageIndicator", () => {
     expect(
       screen.getByRole("progressbar", { name: "上下文占用" }),
     ).toHaveAttribute("aria-valuenow", "27");
-    expect(screen.getByText(/约 266K \/ 1M/)).toBeInTheDocument();
-    expect(screen.getByText(/剩余约 734K/)).toBeInTheDocument();
-    expect(screen.getByText("系统上下文")).toBeInTheDocument();
-    expect(screen.getByText("工具定义")).toBeInTheDocument();
-    expect(screen.getByText("对话消息")).toBeInTheDocument();
-    expect(screen.getByText(/18,700/)).toBeInTheDocument();
-    expect(screen.getAllByText(/240/).length).toBeGreaterThan(0);
-    expect(screen.getByText(/247,060/)).toBeInTheDocument();
-    expect(
-      screen.queryByText(/估算值，不是模型供应商账单/),
-    ).not.toBeInTheDocument();
+    expect(screen.getByText("266K / 1M · 27%")).toBeInTheDocument();
+    expect(screen.getByText("剩余 734K")).toBeInTheDocument();
+    expect(screen.queryByText(/约 /)).not.toBeInTheDocument();
+    expect(screen.queryByText(/实测校准/)).not.toBeInTheDocument();
+    expect(screen.queryByText("系统上下文")).not.toBeInTheDocument();
+    expect(screen.queryByText("工具定义")).not.toBeInTheDocument();
+    expect(screen.queryByText("对话消息")).not.toBeInTheDocument();
   });
 
   it("keeps the last value while exposing the shared error state", async () => {

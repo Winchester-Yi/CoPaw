@@ -217,9 +217,6 @@ def _context_snapshot() -> dict:
         max_tokens=100,
         remaining_tokens=73,
         usage_ratio=0.27,
-        system_context_tokens=10,
-        tool_definition_tokens=2,
-        conversation_tokens=15,
         governance_threshold_ratio=0.65,
         active_threshold_ratio=0.8,
         emergency_threshold_ratio=0.9,
@@ -326,16 +323,10 @@ def test_context_usage_returns_committed_numeric_snapshot(monkeypatch) -> None:
         "max_tokens",
         "remaining_tokens",
         "usage_ratio",
-        "system_context_tokens",
-        "tool_definition_tokens",
-        "conversation_tokens",
         "governance_threshold_ratio",
         "active_threshold_ratio",
         "emergency_threshold_ratio",
         "status",
-        "estimated",
-        "source",
-        "estimated_tokens",
         "measurement",
         "as_of",
     }
@@ -397,7 +388,7 @@ def test_context_usage_marks_failed_capture_snapshot_stale_while_idle(
 def test_context_usage_treats_future_snapshot_as_unavailable(
     monkeypatch,
 ) -> None:
-    snapshot = {**_context_snapshot(), "schema_version": 3}
+    snapshot = {**_context_snapshot(), "schema_version": 4}
     session = _ContextSnapshotSession({CONTEXT_USAGE_STATE_KEY: snapshot})
 
     response = _client(monkeypatch, session=session).get(
