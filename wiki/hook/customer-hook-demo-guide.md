@@ -11,7 +11,8 @@
 | 工具调用前做安全审批、拒绝或参数改写 | `PreToolUse` | `command` | [pre-tool-use-command-demo](pre-tool-use-command-demo/SKILL.md) |
 | 企业统一远端策略中心拦截高风险工具 | `PreToolUse` | `http` | [tenant-pre-tool-use-http-policy-demo](tenant-pre-tool-use-http-policy-demo/README.md) |
 | 只在特定条件下触发 hook，减少误拦截 | `PreToolUse` | `command` + `if` | [conditional-pre-tool-use-demo](conditional-pre-tool-use-demo/SKILL.md) |
-| 工具成功后做审计、摘要或结果压缩 | `PostToolUse` | `http` | [hook-http-demo](hook-http-demo/SKILL.md) |
+| 工具成功后做审计或补充摘要 | `PostToolUse` | `http` | [hook-http-demo](hook-http-demo/SKILL.md) |
+| 工具成功后替换发布的结果 | `PostToolUse` | `http` | [HTTP 改写订单结果](post-tool-use-http-rewrite-demo/README.md) |
 | 工具成功后同时读取工具结果和最近对话 | `PostToolUse` | `command` + 快照 | [snapshot-post-tool-audit-demo](snapshot-post-tool-audit-demo/SKILL.md) |
 | 工具失败后注入统一兜底话术 | `PostToolUseFailure` | `command` | [mcp-failure-fallback-demo](mcp-failure-fallback-demo/SKILL.md) |
 | HTTP 401/403 后阻止继续基于失败结果推进 | `PostToolUse` / `PostToolUseFailure` | `command` | [http-auth-failure-guard-demo](http-auth-failure-guard-demo/SKILL.md) |

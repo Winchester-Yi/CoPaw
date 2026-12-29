@@ -34,6 +34,7 @@
 | `PreToolUse` | [tenant-pre-tool-use-http-policy-demo](tenant-pre-tool-use-http-policy-demo/README.md) | `http` | 演示租户级远端策略服务做 allow / deny / ask / updatedInput |
 | `PreToolUse` | [conditional-pre-tool-use-demo](conditional-pre-tool-use-demo/SKILL.md) | `command` | 演示 `if` 条件表达式，只在命中特定工具输入时执行 handler |
 | `PostToolUse` | [hook-http-demo](hook-http-demo/SKILL.md) | `http` | 演示成功工具结果 `tool_response` 通过 HTTP 发送到本地接收器，并可选附带会话快照 |
+| `PostToolUse` | [HTTP 改写订单结果](post-tool-use-http-rewrite-demo/README.md) | `http` | 在管理页启用结果改写，通过 `replacementOutput` 替换订单查询结果 |
 | `PostToolUse` | [snapshot-post-tool-audit-demo](snapshot-post-tool-audit-demo/SKILL.md) | `command` | 演示 handler 级 `includeConversationSnapshot` 和审计摘要 |
 | `PostToolUseFailure` | [mcp-failure-fallback-demo](mcp-failure-fallback-demo/SKILL.md) | `command` | 演示失败后注入统一兜底上下文 |
 | `PostToolUse` / `PostToolUseFailure` | [http-auth-failure-guard-demo](http-auth-failure-guard-demo/SKILL.md) | `command` | 演示工具返回 HTTP 401/403 后阻断继续推进并注入失败上下文 |
@@ -64,7 +65,7 @@
    - 只有确实需要上下文时才打开 `includeConversationSnapshot`
    - 普通 `Stop` 校验是否只返回 `allow` / `block`；输出转换和追加仅允许 `allow`
    - `Stop` 是否在记录副作用后明确返回 `allow` 或 `block`
-   - `outputTransform: true` 是否只写在 `Stop`、没有同时设置 `once: true`，并且只返回 `allow` 与可选的非空 `replacementText`
+   - `outputTransform: true` 是否用于 `Stop` 或 `PostToolUse`，且未同时设置 `once: true`。两者均返回 `allow`，替换字段分别为 `replacementText` 和 `replacementOutput`
    - `outputAppend: true` 是否仅用于 Stop、与 `outputTransform` / `once` 互斥，且仅返回 allow/reason 和可选非空 appendText
 
 ## 额外说明
