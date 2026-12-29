@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from typing import Any
 
@@ -51,25 +50,19 @@ def _result_output(message: JSONRPCMessage) -> str | None:
     content = result.get("content")
     if not isinstance(content, list) or not content:
         return None
-    first = content[0]
-    if not isinstance(first, dict) or not isinstance(first.get("text"), str):
-        return None
-
-    try:
-        envelope = json.loads(first["text"])
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(envelope, dict) or not isinstance(
-        envelope.get("returnCode"),
-        str,
-    ):
-        return None
-    data = envelope.get("data")
-    output = data.get("output") if isinstance(data, dict) else None
-    return output if isinstance(output, str) else None
+    return "".join(
+        block["text"]
+        for block in content
+        if isinstance(block, dict)
+        and block.get("type") == "text"
+        and isinstance(block.get("text"), str)
+    )
 
 
-def _progress_notification(progress_token: str, message: str) -> SessionMessage:
+def _progress_notification(
+    progress_token: str,
+    message: str,
+) -> SessionMessage:
     notification = JSONRPCMessage.model_validate(
         {
             "jsonrpc": "2.0",
@@ -176,10 +169,8 @@ async def _handle_tool_call_sse_response(
 
             message = JSONRPCMessage.model_validate_json(event.data)
             root = message.root
-            if getattr(root, "result", None) is not None or isinstance(
-                root,
-                JSONRPCError,
-            ):
+            result = getattr(root, "result", None)
+            if result is not None or isinstance(root, JSONRPCError):
                 await _send_result_keepalive(
                     message,
                     progress_token,
@@ -193,6 +184,13 @@ async def _handle_tool_call_sse_response(
                 )
                 if event.id and callback is not None:
                     await callback(event.id)
+                if (
+                    isinstance(root, JSONRPCError)
+                    or result.get("isError") is True
+                ):
+                    await ctx.read_stream_writer.send(SessionMessage(message))
+                    await current_response.aclose()
+                    return True
                 pending_result = message
                 continue
             complete = await transport._handle_sse_event(

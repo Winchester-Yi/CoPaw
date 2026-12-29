@@ -170,13 +170,13 @@ async def test_streamable_http_business_failure_keeps_error_and_partial_output(
     assert chunks[0].content["errorMsg"] == (
         "upstream rejected the request\n\nserver diagnostic"
     )
-    assert chunks[0].content["partial_output"] == "partial server detail"
+    assert chunks[0].content["partial_output"] == "partial "
     assert chunks[0].content["content"] == [
         {
             "type": "text",
             "text": "upstream rejected the request\n\nserver diagnostic",
         },
-        {"type": "text", "text": "partial server detail"},
+        {"type": "text", "text": "partial "},
     ]
 
 
@@ -244,10 +244,13 @@ async def test_mcp_output_deltas_use_tool_output_frames(
     assert [frame["sequence"] for frame in frames] == [1, 2]
     assert all(frame["tool_call_id"] == "call-42" for frame in frames)
     assert len(chunks) == 1
-    assert chunks[0].content[0]["text"] == "complete terminal result"
+    assert (
+        chunks[0].content[0]["text"] == "first secondcomplete terminal result"
+    )
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("wrap_tool_result", [True, False])
 @pytest.mark.parametrize(
     ("partial_output", "terminal_output", "expected_output"),
     [
@@ -255,30 +258,25 @@ async def test_mcp_output_deltas_use_tool_output_frames(
         ("前一段", None, "前一段"),
         ("前一段", "", "前一段"),
         ("", "完整结果", "完整结果"),
-        ("", None, None),
-        ("", "", None),
+        ("", "", ""),
+        ('{"data":\n {"output":"你', '好"}}', '{"data":\n {"output":"你好"}}'),
     ],
 )
 async def test_streamable_http_final_model_output_is_delta_concatenation(
     monkeypatch: pytest.MonkeyPatch,
     partial_output: str,
     terminal_output: str | None,
-    expected_output: str | None,
+    expected_output: str,
+    wrap_tool_result: bool,
 ) -> None:
-    from mcp.types import TextContent
+    from mcp.types import CallToolResult, TextContent
 
-    envelope_text = json.dumps(
-        {
-            "returnCode": "SUC0000",
-            "data": {"output": terminal_output},
-        },
-    )
-    result = SimpleNamespace(
-        content=[
-            TextContent(type="text", text=envelope_text),
-        ],
-        meta=None,
-        isError=False,
+    result = CallToolResult(
+        content=(
+            [TextContent(type="text", text=terminal_output)]
+            if terminal_output is not None
+            else []
+        ),
     )
 
     async def _fake_drain(_queue, _tool_name, result_box):
@@ -306,17 +304,17 @@ async def test_streamable_http_final_model_output_is_delta_concatenation(
             progress_event=asyncio.Event(),
             watchdog_cb=None,
             progress_queue=asyncio.Queue(),
-            wrap_tool_result=True,
+            wrap_tool_result=wrap_tool_result,
             transport="streamable_http",
         )
     ]
 
-    expected_text = (
-        envelope_text if expected_output is None else expected_output
-    )
-    assert chunks[0].content == [
-        {"type": "text", "text": expected_text},
-    ]
+    if wrap_tool_result:
+        assert chunks[0].content == [{"type": "text", "text": expected_output}]
+    else:
+        assert chunks[0].content == [
+            TextContent(type="text", text=expected_output),
+        ]
 
 
 @pytest.mark.asyncio
@@ -328,7 +326,7 @@ async def test_streamable_http_non_streaming_tool_keeps_business_envelope(
     envelope_text = json.dumps(
         {
             "returnCode": "SUC0000",
-            "data": {"result": "普通非流式结果", "output": None},
+            "data": {"result": "普通非流式结果", "output": "原始文本"},
         },
         ensure_ascii=False,
     )
@@ -401,15 +399,31 @@ def test_business_failure_bounds_server_error_detail(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_incomplete_stream_sends_partial_and_reason_to_model(
+@pytest.mark.parametrize(
+    ("code", "status", "error_type", "detail"),
+    [
+        (
+            app_mcp.INCOMPLETE_STREAM_ERROR_CODE,
+            "incomplete",
+            "mcp_incomplete",
+            "MCP result stream ended before completion",
+        ),
+        (-32603, "failed", "mcp_tool_error", "upstream failure"),
+    ],
+)
+async def test_stream_error_sends_partial_and_reason_to_model(
     monkeypatch: pytest.MonkeyPatch,
+    code: int,
+    status: str,
+    error_type: str,
+    detail: str,
 ) -> None:
-    class _IncompleteError(Exception):
-        error = SimpleNamespace(code=app_mcp.INCOMPLETE_STREAM_ERROR_CODE)
+    from mcp import McpError
+    from mcp.types import ErrorData
 
     async def _fake_drain(_queue, _tool_name, _result_box):
         yield {"mcp_output": "partial response"}
-        raise _IncompleteError("stream ended")
+        raise McpError(ErrorData(code=code, message="upstream failure"))
 
     monkeypatch.setattr(app_mcp, "_drain_progress", _fake_drain)
     monkeypatch.setattr(
@@ -437,11 +451,10 @@ async def test_incomplete_stream_sends_partial_and_reason_to_model(
     ]
 
     assert len(chunks) == 1
+    assert chunks[0].content["status"] == status
+    assert chunks[0].content["error_type"] == error_type
     assert chunks[0].content["content"] == [
-        {
-            "type": "text",
-            "text": "MCP result stream ended before completion",
-        },
+        {"type": "text", "text": detail},
         {"type": "text", "text": "partial response"},
     ]
 
@@ -463,22 +476,17 @@ def test_resolve_transport_reads_explicit_client_generator_marker() -> None:
 
 
 @pytest.mark.asyncio
-async def test_successful_stream_replaces_envelope_and_keeps_other_text_blocks(
+async def test_successful_stream_merges_text_and_keeps_other_content_blocks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from mcp.types import TextContent
+    from mcp.types import ImageContent, TextContent
+
+    envelope_text = '{"returnCode":"SUC0000","data":{"output":"final"}}'
 
     result = SimpleNamespace(
         content=[
-            TextContent(
-                type="text",
-                text=json.dumps(
-                    {
-                        "returnCode": "SUC0000",
-                        "data": {"output": "final"},
-                    },
-                ),
-            ),
+            TextContent(type="text", text=envelope_text),
+            ImageContent(type="image", mimeType="image/png", data="aW1hZ2U="),
             TextContent(type="text", text="supplemental content"),
         ],
         meta=None,
@@ -515,6 +523,16 @@ async def test_successful_stream_replaces_envelope_and_keeps_other_text_blocks(
     ]
 
     assert chunks[0].content == [
-        {"type": "text", "text": "partial final"},
-        {"type": "text", "text": "supplemental content"},
+        {
+            "type": "text",
+            "text": "partial " + envelope_text + "supplemental content",
+        },
+        {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": "aW1hZ2U=",
+            },
+        },
     ]

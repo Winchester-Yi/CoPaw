@@ -17,6 +17,8 @@ from agentscope.mcp._client_base import MCPClientBase
 from agentscope.mcp._mcp_function import MCPToolFunction
 from agentscope.tool import ToolResponse
 from mcp import ClientSession as _CS
+from mcp import McpError
+from mcp.types import ContentBlock, TextContent
 from ...agents.tool_failure import build_structured_failure_output
 from ...config.context import (
     get_current_effective_tenant_id,
@@ -112,30 +114,27 @@ def _resolve_transport(tool: MCPToolFunction) -> str | None:
     return getattr(owner, "transport", None)
 
 
-def _replace_business_text_block(
-    content: list[dict[str, Any]],
-    merged_output: str,
-) -> list[dict[str, Any]]:
-    updated = [
-        dict(block) if isinstance(block, dict) else block for block in content
+def _merge_stream_content(
+    content: list[ContentBlock],
+    partial_output: str,
+) -> list[ContentBlock]:
+    text_blocks = {
+        idx: block
+        for idx, block in enumerate(content)
+        if isinstance(block, TextContent)
+    }
+    merged = _bounded_stream_output(
+        partial_output + "".join(block.text for block in text_blocks.values()),
+    )
+    if not text_blocks:
+        return [TextContent(type="text", text=merged), *content]
+
+    first = next(iter(text_blocks))
+    return [
+        block.model_copy(update={"text": merged}) if idx == first else block
+        for idx, block in enumerate(content)
+        if idx == first or idx not in text_blocks
     ]
-    for block in updated:
-        if not isinstance(block, dict) or block.get("type") != "text":
-            continue
-        text = block.get("text")
-        if not isinstance(text, str):
-            continue
-        try:
-            envelope = json.loads(text)
-        except ValueError:
-            continue
-        if (
-            isinstance(envelope, dict)
-            and envelope.get("returnCode") == "SUC0000"
-        ):
-            block["text"] = merged_output
-            return updated
-    return updated
 
 
 def _launch_call_tool(
@@ -271,26 +270,20 @@ async def _call_with_progress(
                 yield chunk
     except Exception as exc:
         error = getattr(exc, "error", None)
-        if getattr(error, "code", None) != INCOMPLETE_STREAM_ERROR_CODE:
-            raise
+        incomplete = (
+            getattr(error, "code", None) == INCOMPLETE_STREAM_ERROR_CODE
+        )
         partial = "".join(partial_output)
-        detail = "MCP result stream ended before completion"
-        failure = build_structured_failure_output(
-            error_type="mcp_incomplete",
-            detail=detail,
-            content=_stream_failure_content(detail, partial),
+        if not incomplete and not (
+            isinstance(exc, McpError) and wrap_tool_result and partial
+        ):
+            raise
+        detail = (
+            "MCP result stream ended before completion"
+            if incomplete
+            else _bounded_stream_output(exc.error.message)
         )
-        bounded_partial = _bounded_stream_output(partial)
-        failure.update(
-            status="incomplete",
-            partial_output=bounded_partial,
-            output=bounded_partial or detail,
-        )
-        yield ToolResponse(
-            content=failure,
-            stream=True,
-            is_last=True,
-        )
+        yield _stream_failure_response(detail, partial, incomplete=incomplete)
         return
     finally:
         task.cancel()
@@ -301,6 +294,7 @@ async def _call_with_progress(
 
     # Yield the final result.
     res = result_box[0]
+    accumulated = "".join(partial_output)
     if wrap_tool_result:
         as_content = MCPClientBase._convert_mcp_content_to_as_blocks(
             res.content,
@@ -311,18 +305,19 @@ async def _call_with_progress(
                 error_type="mcp_tool_error",
                 content=as_content,
             )
+            if accumulated:
+                content["content"].append(
+                    {"type": "text", "text": accumulated},
+                )
+                content.update(partial_output=accumulated, output=accumulated)
         elif transport == "streamable_http":
-            accumulated = "".join(partial_output)
             business_failure = _business_failure(as_content, accumulated)
             if business_failure is not None:
                 content = business_failure
-            else:
-                is_business_result, terminal = _business_output(as_content)
-                if is_business_result and (accumulated or terminal):
-                    merged = _bounded_stream_output(
-                        _merge_stream_output(accumulated, terminal),
-                    )
-                    content = _replace_business_text_block(as_content, merged)
+            elif accumulated:
+                content = MCPClientBase._convert_mcp_content_to_as_blocks(
+                    _merge_stream_content(res.content, accumulated),
+                )
         yield ToolResponse(
             content=content,
             metadata=res.meta,
@@ -330,6 +325,12 @@ async def _call_with_progress(
             is_last=True,
         )
     else:
+        if transport == "streamable_http" and accumulated and not res.isError:
+            res = res.model_copy(
+                update={
+                    "content": _merge_stream_content(res.content, accumulated),
+                },
+            )
         yield res
 
 
@@ -352,7 +353,6 @@ def _business_failure(
     if return_code is None or return_code == "SUC0000":
         return None
 
-    data = envelope.get("data")
     error_message = envelope.get("errorMsg")
     detail = _bounded_stream_output(
         str(error_message or f"MCP tool returned {return_code}"),
@@ -367,11 +367,7 @@ def _business_failure(
     ]
     if extra_text:
         detail = _bounded_stream_output("\n\n".join([detail, *extra_text]))
-    output = data.get("output") if isinstance(data, dict) else None
-    terminal = output if isinstance(output, str) else ""
-    partial = _bounded_stream_output(
-        _merge_stream_output(partial_output, terminal),
-    )
+    partial = _bounded_stream_output(partial_output)
     failure_content = [{"type": "text", "text": detail}]
     if partial:
         failure_content.append({"type": "text", "text": partial})
@@ -390,39 +386,26 @@ def _business_failure(
     return failure
 
 
-def _business_output(
-    content: list[dict[str, Any]],
-) -> tuple[bool, str | None]:
-    if not content or not isinstance(content[0], dict):
-        return False, None
-    text = content[0].get("text")
-    if not isinstance(text, str):
-        return False, None
-    try:
-        envelope = json.loads(text)
-    except ValueError:
-        return False, None
-    if (
-        not isinstance(envelope, dict)
-        or envelope.get("returnCode") != "SUC0000"
-    ):
-        return False, None
-    data = envelope.get("data")
-    output = data.get("output") if isinstance(data, dict) else None
-    return True, output if isinstance(output, str) else None
-
-
-def _merge_stream_output(partial: str, terminal: str | None) -> str:
-    if not terminal:
-        return partial
-    return partial + terminal
-
-
-def _stream_failure_content(detail: str, partial: str) -> list[dict[str, str]]:
+def _stream_failure_response(
+    detail: str,
+    partial: str,
+    *,
+    incomplete: bool,
+) -> ToolResponse:
     content = [{"type": "text", "text": detail}]
     if partial:
         content.append({"type": "text", "text": partial})
-    return content
+    failure = build_structured_failure_output(
+        error_type="mcp_incomplete" if incomplete else "mcp_tool_error",
+        detail=detail,
+        content=content,
+    )
+    failure.update(
+        status="incomplete" if incomplete else "failed",
+        partial_output=partial,
+        output=partial or detail,
+    )
+    return ToolResponse(content=failure, stream=True, is_last=True)
 
 
 # ---------------------------------------------------------------------------

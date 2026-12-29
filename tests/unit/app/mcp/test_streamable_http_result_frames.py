@@ -19,17 +19,15 @@ from swe.app.mcp.streamable_http_frames import (
 
 def _result_event(
     request_id: int,
-    output: str,
-    *,
+    *text_parts: str,
     event_id: str | None = None,
 ) -> str:
-    envelope = json.dumps(
-        {"returnCode": "SUC0000", "data": {"output": output}},
-    )
     message = {
         "jsonrpc": "2.0",
         "id": request_id,
-        "result": {"content": [{"type": "text", "text": envelope}]},
+        "result": {
+            "content": [{"type": "text", "text": text} for text in text_parts],
+        },
     }
     id_line = f"id: {event_id}\n" if event_id else ""
     return f"{id_line}event: message\ndata: {json.dumps(message)}\n\n"
@@ -84,9 +82,9 @@ async def test_interleaved_keepalive_releases_prior_result_as_output_delta():
         },
     }
     body = (
-        _result_event(9, "first")
+        _result_event(9, '{"data":', '\n {"output":"你')
         + f"event: message\ndata: {json.dumps(keepalive)}\n\n"
-        + _result_event(9, "complete")
+        + _result_event(9, '好"}}')
     ).encode()
     response = httpx.Response(
         200,
@@ -105,11 +103,11 @@ async def test_interleaved_keepalive_releases_prior_result_as_output_delta():
     messages = context.read_stream_writer.messages
     assert len(messages) == 5
     synthetic = messages[1].message.root
-    assert synthetic.params["message"] == _OUTPUT_PROGRESS_PREFIX + "first"
-    assert messages[2].message.root.params["message"] == "still working"
-    assert messages[4].message.root.result["content"][0]["text"] == json.dumps(
-        {"returnCode": "SUC0000", "data": {"output": "complete"}},
+    assert synthetic.params["message"] == (
+        _OUTPUT_PROGRESS_PREFIX + '{"data":\n {"output":"你'
     )
+    assert messages[2].message.root.params["message"] == "still working"
+    assert messages[4].message.root.result["content"][0]["text"] == '好"}}'
 
 
 @pytest.mark.asyncio
@@ -156,6 +154,48 @@ async def test_empty_stream_returns_incomplete_error():
     assert (
         context.read_stream_writer.messages[0].message.root.error.code
         == INCOMPLETE_STREAM_ERROR_CODE
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "terminal_payload",
+    [
+        {"error": {"code": -32603, "message": "upstream failure"}},
+        {"result": {"isError": True, "content": []}},
+    ],
+)
+async def test_explicit_error_ends_stream_after_emitting_partial(
+    terminal_payload,
+):
+    context = _request_context()
+    terminal = {"jsonrpc": "2.0", "id": 9, **terminal_payload}
+    body = (
+        _result_event(9, "partial ")
+        + f"event: message\ndata: {json.dumps(terminal)}\n\n"
+        + "event: message\n\n"
+    ).encode()
+    response = httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content=body,
+    )
+
+    await _handle_tool_call_sse_response(
+        _Transport(),
+        response,
+        context,
+        9,
+        "scope@request",
+    )
+
+    messages = context.read_stream_writer.messages
+    assert messages[1].message.root.params["message"] == (
+        _OUTPUT_PROGRESS_PREFIX + "partial "
+    )
+    assert (
+        messages[-1].message.root
+        == JSONRPCMessage.model_validate(terminal).root
     )
 
 
@@ -259,7 +299,11 @@ async def test_final_result_with_event_id_does_not_reconnect(monkeypatch):
         reconnect_calls.append(True)
         raise AssertionError("completed result must not reconnect")
 
-    monkeypatch.setattr(streamable_http_frames, "aconnect_sse", unexpected_reconnect)
+    monkeypatch.setattr(
+        streamable_http_frames,
+        "aconnect_sse",
+        unexpected_reconnect,
+    )
 
     await _handle_tool_call_sse_response(
         _Transport(),
@@ -270,11 +314,15 @@ async def test_final_result_with_event_id_does_not_reconnect(monkeypatch):
     )
 
     assert reconnect_calls == []
-    assert context.read_stream_writer.messages[-1].message.root.result is not None
+    assert (
+        context.read_stream_writer.messages[-1].message.root.result is not None
+    )
 
 
 @pytest.mark.asyncio
-async def test_clean_eof_without_result_resumes_from_last_event_id(monkeypatch):
+async def test_clean_eof_without_result_resumes_from_last_event_id(
+    monkeypatch,
+):
     from contextlib import asynccontextmanager
 
     context = _request_context()
@@ -325,7 +373,11 @@ async def test_clean_eof_without_result_resumes_from_last_event_id(monkeypatch):
         resume_headers.append(headers)
         yield SimpleNamespace(response=resumed_response)
 
-    monkeypatch.setattr(streamable_http_frames, "aconnect_sse", fake_aconnect_sse)
+    monkeypatch.setattr(
+        streamable_http_frames,
+        "aconnect_sse",
+        fake_aconnect_sse,
+    )
     context.client = object()
     transport = SimpleNamespace(
         url="https://mcp.example.test/mcp",
@@ -341,5 +393,9 @@ async def test_clean_eof_without_result_resumes_from_last_event_id(monkeypatch):
         "scope@request",
     )
 
-    assert resume_headers[0][streamable_http_frames.LAST_EVENT_ID] == "cursor-1"
-    assert context.read_stream_writer.messages[-1].message.root.result is not None
+    assert (
+        resume_headers[0][streamable_http_frames.LAST_EVENT_ID] == "cursor-1"
+    )
+    assert (
+        context.read_stream_writer.messages[-1].message.root.result is not None
+    )
