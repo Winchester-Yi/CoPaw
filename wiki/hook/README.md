@@ -6,6 +6,8 @@
 特性总结：[Stop 附加消息](stop-appended-message.md)——最终放行后追加独立文本/Markdown
 气泡，保留正文流式输出，并进入历史和后续模型上下文。
 
+工具结果改写的管理页配置、HTTP 返回格式和人工测试步骤见 [PostToolUse 工具结果改写](hook-runtime.md#posttooluse-工具结果改写)。
+
 除租户级示例外，样例都只放在 `wiki/hook/` 下，目录结构统一遵循 skill 级 hook 的真实布局：
 
 ```text

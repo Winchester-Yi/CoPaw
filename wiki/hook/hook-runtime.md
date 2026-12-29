@@ -63,13 +63,32 @@ Hook Runtime 用于在 Agent 的关键运行节点挂接自定义策略。你可
 | `SessionStart` | 每次请求进入 Agent 主流程前 | 通常无明显提示；如果被阻断，会直接返回阻断原因 | 注入本轮初始上下文、记录开始事件 |
 | `UserPromptSubmit` | 当前请求含有文本用户输入时，在 Agent 处理前 | 通常无明显提示；如果被阻断，会直接返回阻断原因 | 检查输入、设置会话标题、补充本轮上下文 |
 | `PreToolUse` | 工具真正执行前 | 可能直接放行、拒绝、改写输入，或弹出审批卡片 | 工具审批、参数检查、命令改写 |
-| `PostToolUse` | 工具成功返回后 | 成功结果已经保留；普通 `block` 不会撤销它，终止决策会结束当前回合 | 审计记录、补充工具结果说明、在结果出现后停止继续推理 |
+| `PostToolUse` | 工具成功返回后 | 启用结果改写时，工具正文在改写结束后发布。终止决策会结束当前回合 | 审计记录、补充上下文、改写工具结果、结束当前回合 |
 | `PostToolUseFailure` | 工具调用抛出失败后 | 原始失败已被记录；普通 `block` 不会吞掉它，终止决策会结束当前回合 | 记录错误、提示排查方向、在失败后停止继续推理 |
 | `Stop` | 候选回复生成后、正式结束前 | 普通 Stop 时用户通常已看到候选回复；存在潜在输出变换器时，文本会先被保留 | 完成门禁、测试门禁、发布前检查、最终文本格式化 |
 
 实际请求路径里还有一个顺序细节：如果当前请求带有文本用户输入，`UserPromptSubmit` 会在 preflight 阶段先执行；之后系统装配 Agent 主流程时才执行 `SessionStart`。所以上表按生命周期概念排序，不表示所有请求里严格按表格顺序触发。
 
 工具侧的执行路径已经统一：工具成功后都会触发 `PostToolUse`，工具执行抛错后都会触发 `PostToolUseFailure`。这包含普通调用、Tool Guard 预批准调用，以及受保护的 source-built-in tool。后置 hook 仍然不能撤销外部副作用；它能写入上下文，或用终止决策阻止 Agent 基于该结果继续推进。
+
+### PostToolUse 工具结果改写
+
+1. 在 **Hook 管理 → 工具调用后** 编辑处理器，设置要匹配的工具并开启 **改写工具结果**。直接编辑配置时，在对应的 `PostToolUse` handler 上设置 `"outputTransform": true`。
+2. HTTP 类型填写 Hook 接口地址，由接口实现改写逻辑。接口读取请求中的 `tool_response`，并返回下面格式的 JSON。Prompt 类型在页面填写提示词，并可通过 **改写模型** 选择模型。
+3. 保存前可以点击 **执行人工测试**，在测试输入中提供 `tool_response`，其值可以是 `null`。人工测试执行当前处理器，实际聊天中匹配的改写处理器会依次执行，后一个处理器收到前一个处理器改写后的结果。
+
+```json
+{
+  "decision": "allow",
+  "hookSpecificOutput": {
+    "replacementOutput": { "order_id": 123 }
+  }
+}
+```
+
+`replacementOutput` 接受任意 JSON 值。省略该字段时沿用当前结果，显式返回 `null` 时将结果清空。`hookSpecificOutput` 在改写模式下只接受 `replacementOutput`。
+
+运行时负责暂存工具正文，在工具执行和改写期间显示状态与进度，并在改写结束后发布正文。处理器超时、执行失败或返回无效时，运行时显示「工具已执行，结果改写失败」。
 
 ### 关于 `Stop`
 
@@ -98,7 +117,7 @@ Hook Runtime 用于在 Agent 的关键运行节点挂接自定义策略。你可
 {"decision":"allow","reason":"formatted","hookSpecificOutput":{"replacementText":"final text"}}
 ```
 
-省略 `replacementText` 表示保持当前文本。`outputTransform` 仅能用于 `Stop`，不能与 `once: true` 同用；`replacementText` 只能由变换器使用。总时限由 Agent Profile 的 `running.hook_runtime.max_stop_transform_seconds` 控制，默认 30 秒。`failPolicy: allow` 失败时保留当前文本继续；`failPolicy: block` 或预算耗尽时本轮以未完成结束，不投递文本也不自动续跑。
+省略 `replacementText` 表示保持当前文本，`replacementText` 仅供 Stop 变换器使用。总时限由 Agent Profile 的 `running.hook_runtime.max_stop_transform_seconds` 控制，默认 30 秒。`failPolicy: allow` 失败时保留当前文本继续；`failPolicy: block` 或预算耗尽时本轮以未完成结束，不投递文本也不自动续跑。
 
 变换仅作用于可提取文本（字符串或 text block）；工具进度、审批、附件和工具卡片继续实时输出。显式请求的会话快照保持原有行为，可能含原始候选文本。应用日志只记录变换元数据、长度和 SHA-256，不记录候选或替换正文。
 
@@ -258,6 +277,7 @@ Skill 级配置和前两者不同：
 - 引用脚本时必须使用 `hooks/scripts/<filename>`；符号链接、`..` 路径和越出受控库的引用都会被拒绝。保存后的脚本权限会收紧为仅属主可访问。
 - 上传会经过安全扫描：扫描器明确拒绝的文件不会写入；无法判定安全的文件会带警告保留，需由管理员复核。
 - “手工测试”会实际执行一个尚未保存的 handler，可能产生网络或本地命令副作用；测试结果会返回脱敏摘要并写入审计日志，不应直接使用生产敏感 payload。
+- **工具调用后** 支持按处理器启用结果改写。[PostToolUse 工具结果改写](#posttooluse-工具结果改写)
 
 ## 最小配置
 
@@ -361,7 +381,7 @@ Skill 级 `hooks/hooks.json` 示例：
 | `includeConversationSnapshot` | 否 | `true` 时，仅该 handler 会额外收到 `conversation_snapshot` 和 `conversation_snapshot_meta`。默认 `false`。 |
 | `conversationSnapshotLimit` | 否 | 快照最多携带多少条最近消息。默认 `50`，最大 `200`；仅在 `includeConversationSnapshot: true` 时生效。 |
 | `failPolicy` | 否 | handler 自身执行失败时的处理策略，支持 `allow` 或 `block`。`command` / `http` 默认 `allow`，`prompt` 默认 `block`。 |
-| `outputTransform` | 否 | 仅 `Stop` 可用，默认 `false`。为 `true` 时 handler 串行改写最终文本，且不能设置 `once: true`。 |
+| `outputTransform` | 否 | 支持 `Stop` 和 `PostToolUse`，默认 `false`。启用后分别串行改写最终文本和工具结果，且不能设置 `once: true`。 |
 | `outputAppend` | 否 | 仅 `Stop` 可用，默认 `false`。放行后追加独立消息；与同一 handler 的 `outputTransform: true`、`once: true` 互斥，有效失败策略固定为 allow。 |
 
 ### `once: true` 的实际含义
@@ -572,7 +592,7 @@ Skill 级 `hooks/hooks.json` 示例：
 - `PostToolUseFailure`
 - `Stop`
 
-在后置工具事件上，它同样只能观察或补充已发生的结果；若要阻止 Agent 继续基于结果推进，返回回合级终止决策。
+在后置工具事件上，普通 Prompt handler 可观察已发生的结果、补充上下文或返回回合级终止决策。`PostToolUse` 的 Prompt handler 开启 `outputTransform` 后可改写工具结果。
 
 #### 输出格式
 
