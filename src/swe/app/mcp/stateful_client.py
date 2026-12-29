@@ -23,10 +23,11 @@ from datetime import timedelta
 from typing import Any, Literal
 
 import httpx
-from mcp import ClientSession
+from mcp import ClientSession, McpError
 from mcp.client.stdio import StdioServerParameters
 from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.types import TextContent
 
 from agentscope.mcp import StatefulClientBase
 
@@ -34,6 +35,10 @@ from ...constant import (
     MCP_CALL_TIMEOUT,
     MCP_MAX_TOTAL_TIMEOUT,
     MCP_PER_NOTIFICATION_TIMEOUT,
+)
+from .streamable_http_frames import (
+    _OUTPUT_PROGRESS_PREFIX,
+    attach_partial_output,
 )
 
 logger = logging.getLogger(__name__)
@@ -539,10 +544,9 @@ class StdIOStatefulClient(StatefulClientBase):
         self._validate_connection()
 
         progress_event = asyncio.Event()
-        progress_token = None
+        progress_token = meta.get("progressToken") if meta else None
 
-        if meta and "progressToken" in meta:
-            progress_token = meta["progressToken"]
+        if progress_token is not None:
 
             async def _on_progress(_progress, _total, _message):
                 progress_event.set()
@@ -564,11 +568,13 @@ class StdIOStatefulClient(StatefulClientBase):
                 max_total_timeout=max_total,
                 operation=f"call_tool({name})",
                 client_name=self.name,
-                progress_event=progress_event if progress_token else None,
+                progress_event=(
+                    progress_event if progress_token is not None else None
+                ),
                 on_progress_callback=self.on_progress_callback,
             )
         finally:
-            if progress_token:
+            if progress_token is not None:
                 # Delay removal so _receive_loop can still dispatch
                 # in-flight progress notifications that arrive after
                 # the JSON-RPC response but before this finally runs.
@@ -917,42 +923,68 @@ class HttpStatefulClient(StatefulClientBase):
         self._validate_connection()
 
         progress_event = asyncio.Event()
-        progress_token = None
+        progress_token = meta.get("progressToken") if meta else None
+        session = self.session
+        chunks: list[str] = []
 
-        if meta and "progressToken" in meta:
-            progress_token = meta["progressToken"]
+        if progress_token is not None:
 
-            async def _on_progress(_progress, _total, _message):
+            async def _on_progress(_progress, _total, message):
                 progress_event.set()
+                if (
+                    self.transport == "streamable_http"
+                    and isinstance(message, str)
+                    and message.startswith(_OUTPUT_PROGRESS_PREFIX)
+                ):
+                    chunks.append(message[len(_OUTPUT_PROGRESS_PREFIX) :])
                 if self.on_progress_callback is not None:
                     self.on_progress_callback()
 
             # Inject into SDK's _progress_callbacks so _receive_loop
             # can dispatch progress notifications to our handler.
             # pylint: disable=protected-access
-            self.session._progress_callbacks[progress_token] = _on_progress
+            session._progress_callbacks[progress_token] = _on_progress
 
         per_timeout = MCP_PER_NOTIFICATION_TIMEOUT
         max_total = MCP_MAX_TOTAL_TIMEOUT or None
 
         try:
-            return await _call_with_timeout_refresh(
-                self.session.call_tool(name, arguments or {}, meta=meta),
+            result = await _call_with_timeout_refresh(
+                session.call_tool(name, arguments or {}, meta=meta),
                 per_notification_timeout=per_timeout,
                 max_total_timeout=max_total,
                 operation=f"call_tool({name})",
                 client_name=self.name,
-                progress_event=progress_event if progress_token else None,
+                progress_event=(
+                    progress_event if progress_token is not None else None
+                ),
                 on_progress_callback=self.on_progress_callback,
             )
+        except McpError as exc:
+            if chunks:
+                attach_partial_output(exc.error, "".join(chunks))
+            raise
         finally:
-            if progress_token:
-                # Delay removal so _receive_loop can still dispatch
-                # in-flight progress notifications that arrive after
-                # the JSON-RPC response but before this finally runs.
-                await asyncio.sleep(0.1)
-                # pylint: disable=protected-access
-                self.session._progress_callbacks.pop(progress_token, None)
+            # The SDK drains progress messages in order before the response.
+            if progress_token is not None and (
+                session._progress_callbacks.get(progress_token) is _on_progress
+            ):
+                session._progress_callbacks.pop(progress_token, None)
+
+        if not chunks:
+            return result
+
+        partial = "".join(chunks)
+        content = list(result.content)
+        for index, block in enumerate(content):
+            if isinstance(block, TextContent):
+                content[index] = block.model_copy(
+                    update={"text": partial + block.text},
+                )
+                break
+        else:
+            content.insert(0, TextContent(type="text", text=partial))
+        return result.model_copy(update={"content": content})
 
     def _validate_connection(self) -> None:
         """Validate the connection to the MCP server.

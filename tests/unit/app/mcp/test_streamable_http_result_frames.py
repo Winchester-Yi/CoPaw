@@ -6,11 +6,14 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from mcp import McpError
 from mcp.shared.message import SessionMessage
 from mcp.client.streamable_http import StreamableHTTPTransport
 from mcp.types import JSONRPCMessage
 
 from swe.app.mcp import streamable_http_frames
+from swe.app.mcp import stateful_client
+from swe.app.mcp.stateful_client import HttpStatefulClient
 from swe.app.mcp.streamable_http_frames import (
     INCOMPLETE_STREAM_ERROR_CODE,
     _OUTPUT_PROGRESS_PREFIX,
@@ -154,6 +157,122 @@ async def test_result_without_progress_token_includes_all_text():
     assert messages[0].message.root.result["content"] == [
         {"type": "text", "text": "first second\n最后"},
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("progress_token", [None, "test@stream", 0])
+@pytest.mark.parametrize("failed", [False, True])
+async def test_direct_call_preserves_stream_text_and_terminal_metadata(
+    progress_token,
+    failed,
+    monkeypatch,
+):
+    monkeypatch.setattr(stateful_client, "MCP_PER_NOTIFICATION_TIMEOUT", 2)
+    partial = '{"value":"' + "你好" * 11000
+    terminal_blocks = [
+        {
+            "type": "text",
+            "text": '!"',
+            "annotations": {"audience": ["assistant"], "priority": 0.8},
+            "_meta": {"source": "first"},
+        },
+        {"type": "text", "text": "}", "_meta": {"source": "second"}},
+    ]
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if payload["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        request_id = payload["id"]
+        if payload["method"] == "initialize":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {
+                        "protocolVersion": payload["params"][
+                            "protocolVersion"
+                        ],
+                        "capabilities": {},
+                        "serverInfo": {"name": "test", "version": "1"},
+                    },
+                },
+            )
+        if payload["method"] == "tools/list":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {
+                        "tools": [
+                            {
+                                "name": "demo",
+                                "inputSchema": {"type": "object"},
+                            },
+                        ],
+                    },
+                },
+            )
+        assert payload["method"] == "tools/call"
+        assert (
+            payload["params"].get("_meta", {}).get("progressToken")
+            == progress_token
+        )
+        terminal = {"jsonrpc": "2.0", "id": request_id}
+        if failed:
+            terminal["error"] = {
+                "code": -32603,
+                "message": "upstream failure",
+                "data": {"trace": "test"},
+            }
+        else:
+            terminal["result"] = {"content": terminal_blocks}
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=_result_event(request_id, partial)
+            + f"event: message\ndata: {json.dumps(terminal)}\n\n",
+        )
+
+    client = HttpStatefulClient(
+        name="test",
+        transport="streamable_http",
+        url="https://mcp.example.test/mcp",
+        mounts={"https://mcp.example.test": httpx.MockTransport(handle)},
+    )
+    await client.connect(timeout=5)
+    try:
+        meta = (
+            {"progressToken": progress_token}
+            if progress_token is not None
+            else None
+        )
+        if failed:
+            with pytest.raises(McpError, match="upstream failure") as error:
+                await client.call_tool("demo", meta=meta)
+            assert error.value.error.data == {
+                "partial_output": partial,
+                "upstream_data": {"trace": "test"},
+            }
+        else:
+            result = await client.call_tool("demo", meta=meta)
+            assert (
+                result.content[0].text == partial + terminal_blocks[0]["text"]
+            )
+            assert result.content[0].annotations.model_dump(
+                exclude_none=True,
+            ) == {
+                "audience": ["assistant"],
+                "priority": 0.8,
+            }
+            assert result.content[0].meta == {"source": "first"}
+            assert result.content[1].text == "}"
+            assert result.content[1].meta == {"source": "second"}
+        assert not client.session._progress_callbacks
+    finally:
+        await client.close()
 
 
 @pytest.mark.asyncio
