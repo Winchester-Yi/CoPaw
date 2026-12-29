@@ -125,6 +125,7 @@ async def _session_write_scope(
     session_save_path: str,
     *,
     timeout_seconds: float | None = None,
+    archive_scope=None,
 ) -> AsyncIterator[bool]:
     _reject_short_lock_during_execution(session_save_path)
     lock = _get_session_write_lock(session_save_path)
@@ -139,14 +140,23 @@ async def _session_write_scope(
                 timeout_seconds=timeout_seconds,
             ):
                 path = Path(session_save_path)
+                from .cron_history_chunks import (
+                    cron_commit_intent_path,
+                    recover_pending_cron_commit,
+                )
+
+                if cron_commit_intent_path(path).exists():
+                    await _await_durable_worker(
+                        recover_pending_cron_commit(path, scope=archive_scope),
+                    )
                 recovered = False
                 if compaction_recovery_pointer(path).exists():
                     from swe.agents.memory.compaction_install import (
-                        recover_session,
+                        recover_session_async,
                     )
 
                     recovered = await _await_durable_worker(
-                        run_runtime_state_work(recover_session, path),
+                        recover_session_async(path, scope=archive_scope),
                     )
                 yield recovered
         except SessionLockTimeout as exc:
@@ -330,9 +340,11 @@ class SessionExecution:
         session_save_path: str,
         *,
         timeout_seconds: float | None = None,
+        archive_scope=None,
     ) -> None:
         self._session_save_path = session_save_path
         self._timeout_seconds = timeout_seconds
+        self._archive_scope = archive_scope
         self._scope = None
         self._state: dict[str, Any] = {}
         self._revision = 0
@@ -373,6 +385,7 @@ class SessionExecution:
         self._scope = _session_write_scope(
             self._session_save_path,
             timeout_seconds=self._timeout_seconds,
+            archive_scope=self._archive_scope,
         )
         try:
             self.compaction_recovered = await self._scope.__aenter__()
@@ -466,11 +479,16 @@ class SessionExecution:
             except Exception as exc:
                 self._compaction_failed = True
                 raise CompactionRecoveryError(
-                    "Session could not adopt a durable compaction"
+                    "Session could not adopt a durable compaction",
                 ) from exc
 
         async def apply_durable():
-            result = await run_runtime_state_work(install)
+            from swe.agents.memory.compaction_install import is_async_install
+
+            if is_async_install(install):
+                result = await install()
+            else:
+                result = await run_runtime_state_work(install)
             if result is None:
                 return None
             _, persisted = await run_runtime_state_work(
@@ -543,10 +561,23 @@ class SessionExecution:
             )
 
             raise CompactionRecoveryError(
-                "Pending compaction must be recovered before saving"
+                "Pending compaction must be recovered before saving",
             )
         if not isinstance(state, dict):
             raise ValueError("state must be a dict")
+
+        from .cron_history_chunks import (
+            cron_commit_intent_path,
+            validate_cron_commit_target,
+        )
+
+        intent_path = cron_commit_intent_path(self.storage_path)
+        if intent_path.exists():
+            await run_runtime_state_work(
+                validate_cron_commit_target,
+                intent_path,
+                state,
+            )
 
         next_revision = self._revision + 1
         if self._schema_version != 3 and not os.path.exists(
@@ -680,10 +711,14 @@ async def recover_archive_compaction(store, chat_id: str) -> None:
         raise RuntimeError("Invalid Session path in compaction intent")
     path = store.path_for_root.parent / "sessions" / name
     try:
-        async with _session_write_scope(str(path), timeout_seconds=5.0):
+        async with _session_write_scope(
+            str(path),
+            timeout_seconds=5.0,
+            archive_scope=store.workspace_scope,
+        ):
             if intent.exists():
                 raise RuntimeError(
-                    "Chat compaction recovery has not completed"
+                    "Chat compaction recovery has not completed",
                 )
     except TimeoutError as exc:
         from ..conversation_storage.errors import ConflictError
@@ -697,6 +732,17 @@ def session_filename(session_id: str, user_id: str) -> str:
     safe_sid = sanitize_filename(session_id)
     safe_uid = sanitize_filename(user_id) if user_id else ""
     return f"{safe_uid}_{safe_sid}.json" if safe_uid else f"{safe_sid}.json"
+
+
+def _require_file_archive_mode() -> None:
+    from ..conversation_storage.errors import StorageUnavailable
+    from ..conversation_storage.runtime import (
+        METADATA_AUTHORITY,
+        storage_authority,
+    )
+
+    if storage_authority() == METADATA_AUTHORITY:
+        raise StorageUnavailable("MySQL archived turn metadata is unavailable")
 
 
 class SafeJSONSession(SessionBase):
@@ -717,6 +763,7 @@ class SafeJSONSession(SessionBase):
                 The directory to save the session state.
         """
         self.save_dir = save_dir
+        self.archive_scope = None
 
     def _get_save_path(self, session_id: str, user_id: str) -> str:
         """Return a filesystem-safe save path.
@@ -749,15 +796,40 @@ class SafeJSONSession(SessionBase):
         if state.get("schema_version") == 3:
             return None
         from ...agents.memory.turn_state_chunks import (
-            load_archived_turn_state,
+            load_archived_turn_state_legacy,
+            load_turn_from_boundary,
+        )
+        from ..conversation_storage.chunk_metadata_store import (
+            get_chunk_metadata_store,
+            resolve_chunk_scope,
         )
 
-        dialog_root = (
-            Path(self._get_save_path(session_id, user_id)).parent.parent
-            / "dialog"
-        )
+        save_path = Path(self._get_save_path(session_id, user_id))
+        dialog_root = save_path.parent.parent / "dialog"
+        chunk_store = get_chunk_metadata_store()
+        if chunk_store is not None:
+            if not isinstance(chat_id, str) or not chat_id:
+                return None
+            scope = resolve_chunk_scope(
+                scope=self.archive_scope,
+                root_path=save_path.parent.parent,
+            )
+            boundary_id = await chunk_store.get_archived_turn_boundary(
+                scope,
+                chat_id,
+                turn_id,
+            )
+            if boundary_id is None:
+                return None
+            return await run_runtime_state_work(
+                load_turn_from_boundary,
+                dialog_root / chat_id,
+                boundary_id,
+                turn_id,
+            )
+        _require_file_archive_mode()
         return await run_runtime_state_work(
-            load_archived_turn_state,
+            load_archived_turn_state_legacy,
             dialog_root,
             chat_id,
             turn_id,
@@ -770,15 +842,33 @@ class SafeJSONSession(SessionBase):
         )
         if state.get("schema_version") != 3:
             from ...agents.memory.turn_state_chunks import (
-                load_archived_turn_states,
+                load_archived_turn_states_legacy,
+            )
+            from ..conversation_storage.chunk_metadata_store import (
+                get_chunk_metadata_store,
+                resolve_chunk_scope,
             )
 
-            dialog_root = (
-                Path(self._get_save_path(session_id, user_id)).parent.parent
-                / "dialog"
-            )
+            save_path = Path(self._get_save_path(session_id, user_id))
+            dialog_root = save_path.parent.parent / "dialog"
+            chunk_store = get_chunk_metadata_store()
+            if chunk_store is not None:
+                if not isinstance(chat_id, str) or not chat_id:
+                    return turn_summaries(state, chat_id)
+                scope = resolve_chunk_scope(
+                    scope=self.archive_scope,
+                    root_path=save_path.parent.parent,
+                )
+                archived_summaries = (
+                    await chunk_store.list_archived_turn_summaries(
+                        scope,
+                        chat_id,
+                    )
+                )
+                return turn_summaries(state, chat_id, archived_summaries)
+            _require_file_archive_mode()
             archived = await run_runtime_state_work(
-                load_archived_turn_states,
+                load_archived_turn_states_legacy,
                 dialog_root / chat_id,
             )
             if archived:
@@ -910,6 +1000,7 @@ class SafeJSONSession(SessionBase):
         async with _session_write_scope(
             session_save_path,
             timeout_seconds=timeout_seconds,
+            archive_scope=self.archive_scope,
         ):
             yield
 
@@ -925,6 +1016,7 @@ class SafeJSONSession(SessionBase):
         transaction = SessionExecution(
             session_save_path,
             timeout_seconds=timeout_seconds,
+            archive_scope=self.archive_scope,
         )
         async with transaction:
             yield transaction
@@ -961,7 +1053,10 @@ class SafeJSONSession(SessionBase):
     ) -> None:
         """Save state modules to a JSON file using async I/O."""
         session_save_path = self._get_save_path(session_id, user_id=user_id)
-        async with _session_write_scope(session_save_path):
+        async with _session_write_scope(
+            session_save_path,
+            archive_scope=self.archive_scope,
+        ):
             existing_state = await self._read_existing_state_for_save(
                 session_save_path,
             )
@@ -991,7 +1086,10 @@ class SafeJSONSession(SessionBase):
         """Load state modules from a JSON file using async I/O."""
         session_save_path = self._get_save_path(session_id, user_id=user_id)
         if compaction_recovery_pointer(Path(session_save_path)).exists():
-            async with _session_write_scope(session_save_path):
+            async with _session_write_scope(
+                session_save_path,
+                archive_scope=self.archive_scope,
+            ):
                 exists, states = await run_runtime_state_work(
                     _read_json_state_sync,
                     session_save_path,
@@ -1085,12 +1183,12 @@ class SafeJSONSession(SessionBase):
         )
         if exists:
             if hydrate_chunks:
-                from .cron_history_chunks import hydrate_cron_state
+                from .cron_history_chunks import hydrate_cron_state_async
 
-                states = await run_runtime_state_work(
-                    hydrate_cron_state,
+                states = await hydrate_cron_state_async(
                     session_save_path,
                     states,
+                    scope=self.archive_scope,
                 )
             logger.info(
                 "Get session state dict from %s successfully.",
@@ -1123,12 +1221,12 @@ class SafeJSONSession(SessionBase):
             allow_not_exist=allow_not_exist,
         )
         if exists and hydrate_chunks:
-            from .cron_history_chunks import hydrate_cron_state
+            from .cron_history_chunks import hydrate_cron_state_async
 
-            states = await run_runtime_state_work(
-                hydrate_cron_state,
+            states = await hydrate_cron_state_async(
                 session_save_path,
                 states,
+                scope=self.archive_scope,
             )
         return states if exists else {}
 
@@ -1191,7 +1289,10 @@ class SafeJSONSession(SessionBase):
         if state is None:
             state = {}
         session_save_path = self._get_save_path(session_id, user_id=user_id)
-        async with _session_write_scope(session_save_path):
+        async with _session_write_scope(
+            session_save_path,
+            archive_scope=self.archive_scope,
+        ):
             previous = await self._read_existing_state_for_save(
                 session_save_path,
             )
@@ -1216,6 +1317,7 @@ class SafeJSONSession(SessionBase):
         async with _session_write_scope(
             session_save_path,
             timeout_seconds=timeout_seconds,
+            archive_scope=self.archive_scope,
         ):
             exists, states = await run_runtime_state_work(
                 _read_json_state_sync,
@@ -1236,17 +1338,17 @@ class SafeJSONSession(SessionBase):
                     ),
                 )
             from .cron_history_chunks import (
-                hydrate_cron_state,
+                hydrate_cron_state_async,
                 marker,
-                rewrite_cron_chunks,
+                rewrite_cron_chunks_async,
             )
 
             chunked = marker(states) is not None
             if chunked:
-                states = await run_runtime_state_work(
-                    hydrate_cron_state,
+                states = await hydrate_cron_state_async(
                     session_save_path,
                     states,
+                    scope=self.archive_scope,
                 )
             baseline = terminal_fingerprints(states)
             for turn_id in hydrate_turn_ids:
@@ -1265,10 +1367,11 @@ class SafeJSONSession(SessionBase):
             if not isinstance(updated_state, dict):
                 raise ValueError("mutator must return a dict or None")
             if chunked:
-                updated_state = await run_runtime_state_work(
-                    rewrite_cron_chunks,
+                updated_state = await rewrite_cron_chunks_async(
                     session_save_path,
                     updated_state,
+                    scope=self.archive_scope,
+                    journal=True,
                 )
 
             if previous.get("schema_version") == 3:
@@ -1302,6 +1405,15 @@ class SafeJSONSession(SessionBase):
                     session_save_path,
                     updated_state,
                     states,
+                )
+            if chunked:
+                from .cron_history_chunks import recover_pending_cron_commit
+
+                await _await_durable_worker(
+                    recover_pending_cron_commit(
+                        session_save_path,
+                        scope=self.archive_scope,
+                    ),
                 )
 
         logger.info(

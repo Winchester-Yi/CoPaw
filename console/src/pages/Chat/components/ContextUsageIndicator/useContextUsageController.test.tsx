@@ -15,19 +15,15 @@ vi.mock("@/api/modules/chat", () => ({
 
 const freshSnapshot: ContextUsageSnapshot = {
   available: true,
-  schema_version: 1,
+  schema_version: 3,
   used_tokens: 20,
   max_tokens: 100,
   remaining_tokens: 80,
   usage_ratio: 0.2,
-  system_context_tokens: 5,
-  tool_definition_tokens: 5,
-  conversation_tokens: 10,
   governance_threshold_ratio: 0.65,
   active_threshold_ratio: 0.8,
   emergency_threshold_ratio: 0.9,
   status: "normal",
-  estimated: true,
   stale: false,
   as_of: "2026-09-02T08:00:00Z",
 };

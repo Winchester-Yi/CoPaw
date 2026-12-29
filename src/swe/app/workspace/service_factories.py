@@ -46,6 +46,7 @@ async def create_chat_service(ws: "Workspace", service):
             repo=chat_repo,
             archive_store=ConversationArchiveStore(
                 ws.workspace_dir / "dialog",
+                scope=getattr(chat_repo, "scope", None),
             ),
             resource_root=ws.workspace_dir / ".scenario_sessions",
             expert_dependency_root=ws.workspace_dir,
@@ -55,8 +56,27 @@ async def create_chat_service(ws: "Workspace", service):
         await cm.cleanup_deleted_chat_resources()
 
     # Always wire to new runner
-    ws._service_manager.services["runner"].set_chat_manager(cm)
+    runner = ws._service_manager.services["runner"]
+    runner.set_chat_manager(cm)
+    _bind_workspace_archive(cm, getattr(runner, "memory_manager", None))
     # pylint: enable=protected-access
+
+
+def _bind_workspace_archive(chat_manager, memory_manager):
+    archive = getattr(chat_manager, "archive_store", None)
+    bind_archive = getattr(memory_manager, "bind_conversation_archive", None)
+    if archive is not None and callable(bind_archive):
+        bind_archive(archive)
+
+
+def bind_runner_memory(ws: "Workspace", memory_manager):
+    """Bind the shared archive regardless of which service initialized first."""
+    runner = ws._service_manager.services["runner"]
+    runner.memory_manager = memory_manager
+    _bind_workspace_archive(
+        ws._service_manager.services.get("chat_manager"),
+        memory_manager,
+    )
 
 
 async def _init_zhaohu_binding(ws: "Workspace", zhaohu_cfg):

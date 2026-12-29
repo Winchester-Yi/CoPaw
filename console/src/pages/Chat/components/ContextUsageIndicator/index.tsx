@@ -32,10 +32,6 @@ function formatCompactTokens(value: number): string {
   return String(value);
 }
 
-function formatFullTokens(value: number): string {
-  return value.toLocaleString("en-US");
-}
-
 function getPercentage(snapshot: ContextUsageAvailableSnapshot): number {
   return Math.max(0, Math.round(snapshot.usage_ratio * 100));
 }
@@ -49,12 +45,6 @@ function ContextUsageDetails({
 }) {
   const percentage = getPercentage(snapshot);
   const progressPercentage = Math.min(percentage, 100);
-  const calibrated = snapshot.source === "provider_calibrated";
-  const categories = [
-    ["系统上下文", snapshot.system_context_tokens],
-    ["工具定义", snapshot.tool_definition_tokens],
-    ["对话消息", snapshot.conversation_tokens],
-  ] as const;
 
   return (
     <div className={styles.details} role="dialog" aria-label="上下文占用详情">
@@ -62,7 +52,6 @@ function ContextUsageDetails({
         <div>
           <div className={styles.title}>上下文占用</div>
           <div className={styles.total}>
-            {calibrated ? "实测校准 " : "约 "}
             {formatCompactTokens(snapshot.used_tokens)} /{" "}
             {formatCompactTokens(snapshot.max_tokens)} · {percentage}%
           </div>
@@ -88,25 +77,7 @@ function ContextUsageDetails({
         />
       </div>
       <div className={styles.remaining}>
-        {calibrated ? "剩余（实测校准）" : "剩余约"}{" "}
-        {formatCompactTokens(snapshot.remaining_tokens)}
-      </div>
-      <div className={styles.categories}>
-        {categories.map(([label, value]) => {
-          const compactValue = formatCompactTokens(value);
-          const fullValue = formatFullTokens(value);
-          return (
-            <div className={styles.category} key={label}>
-              <span>{label}</span>
-              <span className={styles.value}>
-                ~{compactValue}
-                {compactValue !== fullValue ? (
-                  <span className={styles.fullValue}>{fullValue}</span>
-                ) : null}
-              </span>
-            </div>
-          );
-        })}
+        剩余 {formatCompactTokens(snapshot.remaining_tokens)}
       </div>
       {snapshot.stale ? (
         <p className={styles.notice}>正在生成，显示上次保存结果。</p>

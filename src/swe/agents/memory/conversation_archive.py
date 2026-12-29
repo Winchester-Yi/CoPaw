@@ -300,13 +300,84 @@ class ConversationArchiveStore:
         dialog_root: str | Path,
         *,
         cursor_secret: bytes | None = None,
+        chunk_metadata_store: Any = None,
+        scope: Any = None,
     ) -> None:
         self._dialog_root = Path(dialog_root)
         self._cursor_secret = cursor_secret or _load_or_create_cursor_secret()
+        self._chunk_metadata_store = chunk_metadata_store
+        self._scope = scope
         if not self._cursor_secret:
             raise ValueError(
                 "Conversation archive cursor secret must not be empty",
             )
+
+    def _chunk_store(self) -> Any:
+        if self._chunk_metadata_store is not None:
+            return self._chunk_metadata_store
+        from swe.app.conversation_storage.chunk_metadata_store import (
+            get_chunk_metadata_store,
+        )
+
+        store = get_chunk_metadata_store()
+        if store is None:
+            from swe.app.conversation_storage.errors import StorageUnavailable
+            from swe.app.conversation_storage.runtime import (
+                METADATA_AUTHORITY,
+                storage_authority,
+            )
+
+            if (
+                self._scope is not None
+                or storage_authority() == METADATA_AUTHORITY
+            ):
+                raise StorageUnavailable(
+                    "MySQL archive metadata is unavailable",
+                )
+        return store
+
+    @property
+    def workspace_scope(self):
+        return self._scope
+
+    def attach_memory(self, memory, chat_id: str):
+        return attach_conversation_archive(
+            memory,
+            self._dialog_root,
+            chat_id,
+            archive_store=self,
+        )
+
+    async def prepare_memory(self, memory, chat_id: str):
+        return await _durable_thread(self.attach_memory, memory, chat_id)
+
+    def _chunk_scope(self) -> tuple[bytes, bytes, bytes, bytes]:
+        from swe.app.conversation_storage.chunk_metadata_store import (
+            resolve_chunk_scope,
+        )
+
+        return resolve_chunk_scope(
+            scope=self._scope,
+            root_path=self._dialog_root.parent,
+        )
+
+    async def _load_db_manifest(
+        self,
+        canonical_chat_id: str,
+        *,
+        epoch: int | None = None,
+    ) -> dict[str, list[dict[str, Any]]] | None:
+        chunk_store = self._chunk_store()
+        if chunk_store is None:
+            return None
+        boundaries = await chunk_store.list_archive_boundaries(
+            self._chunk_scope(),
+            canonical_chat_id,
+            epoch=epoch,
+        )
+        # An empty SQL result is the committed archive view. None is reserved
+        # for the explicitly file-backed storage mode.
+        return {"boundaries": boundaries}
 
     def _storage_for_write(self, canonical: str) -> CheckpointStorageV2:
         if self._tombstone_path(canonical).exists():
@@ -991,13 +1062,55 @@ class ConversationArchiveStore:
         chat_id: str,
         messages: Sequence[Msg],
     ) -> ConversationArchiveBoundary:
-        """Write one immutable batch, then make it visible through manifest."""
-        return await _durable_thread(self._commit, chat_id, messages)
+        """Write one immutable batch, then commit its boundary metadata."""
+        canonical = self._validate_chat_id(chat_id)
+        chunk_store = self._chunk_store()
+        if chunk_store is None:
+            return await _durable_thread(
+                self._commit,
+                canonical,
+                messages,
+                False,
+            )
+        from swe.app.runner.session_lock import AsyncSessionFileLock
+
+        async with AsyncSessionFileLock(self.chat_lock_path(canonical)):
+            boundary = await _durable_thread(
+                self._commit_already_locked,
+                canonical,
+                messages,
+                True,
+            )
+            await chunk_store.append_archive_boundary(
+                self._chunk_scope(),
+                boundary,
+            )
+            return boundary
+
+    def _commit_already_locked(
+        self,
+        canonical_chat_id: str,
+        messages: Sequence[Msg],
+        skip_nas_manifest: bool = False,
+    ) -> ConversationArchiveBoundary:
+        if not messages:
+            raise ValueError("Cannot archive an empty message batch")
+        archived_messages = list(messages)
+        if not all(isinstance(message, Msg) for message in archived_messages):
+            raise TypeError(
+                "Conversation archive messages must be Msg instances",
+            )
+        return self._commit_locked(
+            canonical_chat_id,
+            archived_messages,
+            skip_nas_manifest=skip_nas_manifest,
+        )
 
     def _commit(
         self,
         chat_id: str,
         messages: Sequence[Msg],
+        skip_nas_manifest: bool = False,
     ) -> ConversationArchiveBoundary:
         canonical_chat_id = self._validate_chat_id(chat_id)
         if not messages:
@@ -1009,9 +1122,12 @@ class ConversationArchiveStore:
                 "Conversation archive messages must be Msg instances",
             )
 
-        chat_dir = self.path_for(canonical_chat_id)
         with self._chat_lock(canonical_chat_id):
-            return self._commit_locked(canonical_chat_id, archived_messages)
+            return self._commit_locked(
+                canonical_chat_id,
+                archived_messages,
+                skip_nas_manifest=skip_nas_manifest,
+            )
 
     def _commit_locked(
         self,
@@ -1020,11 +1136,13 @@ class ConversationArchiveStore:
         *,
         checkpoint: CheckpointRecord | None = None,
         boundary_id: str | None = None,
+        skip_nas_manifest: bool = False,
     ) -> ConversationArchiveBoundary:
         """Archive under an already-held Chat lock.
 
-        If a checkpoint is supplied, write it after the durable batch and before
-        the manifest makes that batch visible to archive readers.
+        When ``skip_nas_manifest`` is True (database-backed metadata), only the
+        immutable NAS batch (and optional checkpoint record) is persisted here;
+        the caller commits boundary metadata to MySQL immediately afterward.
         """
         if self._tombstone_path(canonical_chat_id).exists():
             raise ValueError("Conversation archive has been deleted")
@@ -1038,7 +1156,7 @@ class ConversationArchiveStore:
             from .compaction_install import CompactionRecoveryError
 
             raise CompactionRecoveryError(
-                "Recover Session compaction before archiving"
+                "Recover Session compaction before archiving",
             )
         chat_dir.mkdir(parents=True, exist_ok=True)
         boundary = ConversationArchiveBoundary(
@@ -1056,12 +1174,17 @@ class ConversationArchiveStore:
         if v2.exists:
             head = v2.head()
             boundary = replace(boundary, epoch=head["epoch"])
-            manifest = self._append_manifest_boundary(
-                chat_dir,
-                v2,
-                head,
-                boundary.to_dict(),
-            )
+            if skip_nas_manifest:
+                if checkpoint is not None:
+                    v2.publish(
+                        record=replace(
+                            checkpoint,
+                            archived_through=boundary.id,
+                        ),
+                    )
+                return boundary
+            manifest = self._read_manifest(chat_dir / _MANIFEST_NAME)
+            manifest["boundaries"].append(boundary.to_dict())
             v2.publish(
                 record=(
                     replace(checkpoint, archived_through=boundary.id)
@@ -1071,11 +1194,20 @@ class ConversationArchiveStore:
                 manifest=manifest,
             )
             return boundary
+        current_epoch = self._read_current_epoch(chat_dir)
+        boundary = replace(boundary, epoch=current_epoch)
+        if skip_nas_manifest:
+            if checkpoint is not None:
+                self._write_checkpoint_locked(
+                    canonical_chat_id,
+                    replace(checkpoint, archived_through=boundary.id),
+                )
+            return boundary
         self._write_evidence_epochs(
             chat_dir,
             boundary.id,
             messages,
-            self._read_current_epoch(chat_dir),
+            current_epoch,
         )
         if checkpoint is not None:
             self._write_checkpoint_locked(
@@ -1274,7 +1406,7 @@ class ConversationArchiveStore:
             from .compaction_install import CompactionRecoveryError
 
             raise CompactionRecoveryError(
-                "Recover Session compaction before writing checkpoint"
+                "Recover Session compaction before writing checkpoint",
             )
         span = _checkpoint_span(canonical_chat_id, "save")
         with span or nullcontext():
@@ -1374,12 +1506,31 @@ class ConversationArchiveStore:
         candidate_id: str,
     ) -> CheckpointCommitResult:
         """Archive source messages and activate one validated candidate."""
-        return await _durable_thread(
-            self._commit_checkpoint,
-            chat_id,
-            messages,
-            candidate_id,
-        )
+        canonical = self._validate_chat_id(chat_id)
+        chunk_store = self._chunk_store()
+        if chunk_store is None:
+            return await _durable_thread(
+                self._commit_checkpoint,
+                canonical,
+                messages,
+                candidate_id,
+                False,
+            )
+        from swe.app.runner.session_lock import AsyncSessionFileLock
+
+        async with AsyncSessionFileLock(self.chat_lock_path(canonical)):
+            result = await _durable_thread(
+                self._commit_checkpoint_already_locked,
+                canonical,
+                messages,
+                candidate_id,
+                True,
+            )
+            await chunk_store.append_archive_boundary(
+                self._chunk_scope(),
+                result.boundary,
+            )
+            return result
 
     async def commit_ready_checkpoint(
         self,
@@ -1387,45 +1538,78 @@ class ConversationArchiveStore:
         messages: Sequence[Msg],
     ) -> CheckpointCommitResult | None:
         """Atomically archive messages with the newest still-valid candidate."""
-        return await _durable_thread(
-            self._commit_ready_checkpoint,
-            chat_id,
-            messages,
-        )
+        canonical = self._validate_chat_id(chat_id)
+        chunk_store = self._chunk_store()
+        if chunk_store is None:
+            return await _durable_thread(
+                self._commit_ready_checkpoint,
+                canonical,
+                messages,
+                False,
+            )
+        from swe.app.runner.session_lock import AsyncSessionFileLock
+
+        async with AsyncSessionFileLock(self.chat_lock_path(canonical)):
+            result = await _durable_thread(
+                self._commit_ready_checkpoint_already_locked,
+                canonical,
+                messages,
+                True,
+            )
+            if result is not None:
+                await chunk_store.append_archive_boundary(
+                    self._chunk_scope(),
+                    result.boundary,
+                )
+            return result
 
     def _commit_ready_checkpoint(
         self,
         chat_id: str,
         messages: Sequence[Msg],
+        skip_nas_manifest: bool = False,
     ) -> CheckpointCommitResult | None:
         canonical_chat_id = self._validate_chat_id(chat_id)
         with self._chat_lock(canonical_chat_id):
-            self._storage_for_write(canonical_chat_id)
-            state, current_sequence = self._read_checkpoint_metadata_locked(
+            return self._commit_ready_checkpoint_already_locked(
                 canonical_chat_id,
+                messages,
+                skip_nas_manifest,
             )
-            for candidate in sorted(
-                self._read_candidates(canonical_chat_id),
-                key=lambda item: item.created_at,
-                reverse=True,
+
+    def _commit_ready_checkpoint_already_locked(
+        self,
+        canonical_chat_id: str,
+        messages: Sequence[Msg],
+        skip_nas_manifest: bool = False,
+    ) -> CheckpointCommitResult | None:
+        self._storage_for_write(canonical_chat_id)
+        state, current_sequence = self._read_checkpoint_metadata_locked(
+            canonical_chat_id,
+        )
+        for candidate in sorted(
+            self._read_candidates(canonical_chat_id),
+            key=lambda item: item.created_at,
+            reverse=True,
+        ):
+            if tuple(message.id for message in messages) != (
+                candidate.source_message_ids
             ):
-                if tuple(message.id for message in messages) != (
-                    candidate.source_message_ids
-                ):
-                    continue
-                if validate_precompaction_candidate(
-                    candidate,
-                    state.record,
-                    current_sequence,
-                ).is_valid:
-                    candidate_id = candidate.id
-                    break
-            else:
-                return None
-        return self._commit_checkpoint(
+                continue
+            if validate_precompaction_candidate(
+                candidate,
+                state.record,
+                current_sequence,
+            ).is_valid:
+                candidate_id = candidate.id
+                break
+        else:
+            return None
+        return self._commit_checkpoint_already_locked(
             canonical_chat_id,
             messages,
             candidate_id,
+            skip_nas_manifest=skip_nas_manifest,
         )
 
     def _commit_checkpoint(
@@ -1433,8 +1617,24 @@ class ConversationArchiveStore:
         chat_id: str,
         messages: Sequence[Msg],
         candidate_id: str,
+        skip_nas_manifest: bool = False,
     ) -> CheckpointCommitResult:
         canonical_chat_id = self._validate_chat_id(chat_id)
+        with self._chat_lock(canonical_chat_id):
+            return self._commit_checkpoint_already_locked(
+                canonical_chat_id,
+                messages,
+                candidate_id,
+                skip_nas_manifest=skip_nas_manifest,
+            )
+
+    def _commit_checkpoint_already_locked(
+        self,
+        canonical_chat_id: str,
+        messages: Sequence[Msg],
+        candidate_id: str,
+        skip_nas_manifest: bool = False,
+    ) -> CheckpointCommitResult:
         archived_messages = list(messages)
         if not archived_messages or not all(
             isinstance(message, Msg) for message in archived_messages
@@ -1442,69 +1642,69 @@ class ConversationArchiveStore:
             raise ValueError(
                 "Checkpoint commit requires non-empty Msg messages",
             )
-        with self._chat_lock(canonical_chat_id):
-            self._storage_for_write(canonical_chat_id)
-            state, current_sequence = self._read_checkpoint_metadata_locked(
-                canonical_chat_id,
+        self._storage_for_write(canonical_chat_id)
+        state, current_sequence = self._read_checkpoint_metadata_locked(
+            canonical_chat_id,
+        )
+        candidate = self._read_candidate(canonical_chat_id, candidate_id)
+        if candidate is None:
+            raise ValueError("Checkpoint candidate does not exist")
+        if tuple(message.id for message in archived_messages) != (
+            candidate.source_message_ids
+        ):
+            raise ValueError(
+                "Checkpoint source message prefix does not match candidate",
             )
-            candidate = self._read_candidate(canonical_chat_id, candidate_id)
-            if candidate is None:
-                raise ValueError("Checkpoint candidate does not exist")
-            if tuple(message.id for message in archived_messages) != (
-                candidate.source_message_ids
-            ):
-                raise ValueError(
-                    "Checkpoint source message prefix does not match candidate",
+        validation = validate_precompaction_candidate(
+            candidate,
+            state.record,
+            current_sequence,
+        )
+        if not validation.is_valid:
+            raise ValueError(
+                "Checkpoint candidate is not ready: "
+                + "; ".join(validation.errors),
+            )
+        record = replace(candidate.record, archived_through=None)
+        chat_dir = self.path_for(canonical_chat_id)
+        checkpoint_before = self._snapshot_file(
+            self._checkpoint_path(canonical_chat_id),
+        )
+        evidence_epochs_before = self._snapshot_file(
+            self._evidence_epochs_path(chat_dir),
+        )
+        try:
+            span = _checkpoint_span(canonical_chat_id, "save")
+            with span or nullcontext():
+                boundary = self._commit_locked(
+                    canonical_chat_id,
+                    archived_messages,
+                    checkpoint=record,
+                    skip_nas_manifest=skip_nas_manifest,
                 )
-            validation = validate_precompaction_candidate(
-                candidate,
-                state.record,
-                current_sequence,
-            )
-            if not validation.is_valid:
-                raise ValueError(
-                    "Checkpoint candidate is not ready: "
-                    + "; ".join(validation.errors),
-                )
-            record = replace(candidate.record, archived_through=None)
-            chat_dir = self.path_for(canonical_chat_id)
-            checkpoint_before = self._snapshot_file(
-                self._checkpoint_path(canonical_chat_id),
-            )
-            evidence_epochs_before = self._snapshot_file(
-                self._evidence_epochs_path(chat_dir),
-            )
-            try:
-                span = _checkpoint_span(canonical_chat_id, "save")
-                with span or nullcontext():
-                    boundary = self._commit_locked(
-                        canonical_chat_id,
-                        archived_messages,
-                        checkpoint=record,
+                if span is not None:
+                    span.end(
+                        status="succeeded",
+                        checkpoint_id=record.checkpoint_id,
                     )
-                    if span is not None:
-                        span.end(
-                            status="succeeded",
-                            checkpoint_id=record.checkpoint_id,
-                        )
-            except Exception:
-                # The batch is intentionally still invisible without a manifest
-                # entry. Restore the two derived files so the pending candidate
-                # remains valid and the same request can be retried safely.
-                self._restore_file(
-                    self._checkpoint_path(canonical_chat_id),
-                    checkpoint_before,
-                )
-                self._restore_file(
-                    self._evidence_epochs_path(chat_dir),
-                    evidence_epochs_before,
-                )
-                raise
-            record = replace(record, archived_through=boundary.id)
-            self._candidate_path(canonical_chat_id, candidate.id).unlink(
-                missing_ok=True,
+        except Exception:
+            # The batch is intentionally still invisible without a manifest
+            # entry. Restore the two derived files so the pending candidate
+            # remains valid and the same request can be retried safely.
+            self._restore_file(
+                self._checkpoint_path(canonical_chat_id),
+                checkpoint_before,
             )
-            return CheckpointCommitResult(boundary, record)
+            self._restore_file(
+                self._evidence_epochs_path(chat_dir),
+                evidence_epochs_before,
+            )
+            raise
+        record = replace(record, archived_through=boundary.id)
+        self._candidate_path(canonical_chat_id, candidate.id).unlink(
+            missing_ok=True,
+        )
+        return CheckpointCommitResult(boundary, record)
 
     async def reset_checkpoint_epoch(
         self,
@@ -1513,9 +1713,13 @@ class ConversationArchiveStore:
         reason: str,
     ) -> CheckpointArchiveState:
         """Start a new default-context epoch without deleting Chat evidence."""
+        from swe.app.runner.async_compaction import invalidate_chat_compaction
+
+        canonical = self._validate_chat_id(chat_id)
+        invalidate_chat_compaction(canonical)
         return await _durable_thread(
             self._reset_checkpoint_epoch,
-            chat_id,
+            canonical,
             reason,
         )
 
@@ -1533,7 +1737,7 @@ class ConversationArchiveStore:
                 from .compaction_install import CompactionRecoveryError
 
                 raise CompactionRecoveryError(
-                    "Recover Session compaction before resetting epoch"
+                    "Recover Session compaction before resetting epoch",
                 )
             v2 = self._storage_for_write(canonical_chat_id)
             prior_epoch = self._read_current_epoch(chat_dir)
@@ -1615,15 +1819,18 @@ class ConversationArchiveStore:
         Exact references are authoritative. Semantic lookup is limited to
         message text, role/name, and an ISO-8601 interval.
         """
+        canonical = self._validate_chat_id(chat_id)
+        db_manifest = await self._load_db_manifest(canonical)
         return await _durable_thread(
             self._recover_evidence,
-            chat_id,
+            canonical,
             epoch,
             refs,
             query,
             kinds,
             time_range,
             limit,
+            db_manifest,
         )
 
     def _recover_evidence(
@@ -1635,6 +1842,7 @@ class ConversationArchiveStore:
         kinds: Sequence[str] | None,
         time_range: str | None,
         limit: int,
+        db_manifest: dict[str, list[dict[str, Any]]] | None = None,
     ) -> list[Msg]:
         canonical_chat_id = self._validate_chat_id(chat_id)
         if limit <= 0:
@@ -1656,7 +1864,11 @@ class ConversationArchiveStore:
             ):
                 return []
             chat_dir = self.path_for(canonical_chat_id)
-            manifest = self._read_manifest(chat_dir / _MANIFEST_NAME)
+            manifest = (
+                db_manifest
+                if db_manifest is not None
+                else self._read_manifest(chat_dir / _MANIFEST_NAME)
+            )
             evidence_epochs_path = self._evidence_epochs_path(chat_dir)
             is_legacy_epoch_one = (
                 not evidence_epochs_path.exists() and state.current_epoch == 1
@@ -1840,12 +2052,15 @@ class ConversationArchiveStore:
         The snapshot digest supports a second read across session/archive
         migration. Callers must also check the online session and Chat identity.
         """
+        canonical = self._validate_chat_id(chat_id)
+        db_manifest = await self._load_db_manifest(canonical)
         return await _durable_thread(
             self._read_evidence_occurrence,
-            chat_id,
+            canonical,
             reference_id,
             message_id,
             max_bytes,
+            db_manifest,
         )
 
     def _read_evidence_occurrence(
@@ -1854,6 +2069,7 @@ class ConversationArchiveStore:
         reference_id,
         message_id,
         max_bytes,
+        db_manifest=None,
     ):
         canonical = self._validate_chat_id(chat_id)
         if (
@@ -1869,6 +2085,14 @@ class ConversationArchiveStore:
             if self._tombstone_path(canonical).exists():
                 return {"status": "unavailable", "message": None}
             try:
+                if db_manifest is not None:
+                    return self._scan_evidence_occurrence(
+                        canonical,
+                        reference_id,
+                        message_id,
+                        max_bytes,
+                        db_manifest=db_manifest,
+                    )
                 return self._scan_evidence_occurrence(
                     canonical,
                     reference_id,
@@ -1878,15 +2102,59 @@ class ConversationArchiveStore:
             except (OSError, ValueError, TypeError, KeyError, UnicodeError):
                 return {"status": "unavailable", "message": None}
 
+    @staticmethod
+    def _scan_evidence_boundary(
+        path: Path,
+        expected_count: int,
+        reference_id: str,
+        message_id: str,
+        digest: Any,
+        total: int,
+        matched: Msg | None,
+    ) -> tuple[int, Msg | None, bool]:
+        with path.open("rb") as handle:
+            count = 0
+            while True:
+                line = handle.readline(_MAX_EVIDENCE_SCAN_BYTES + 1)
+                if not line:
+                    break
+                total += len(line)
+                if total > _MAX_EVIDENCE_SCAN_BYTES:
+                    raise ValueError("Evidence scan limit exceeded")
+                digest.update(line)
+                count += 1
+                value = json.loads(line)
+                if not isinstance(value, dict):
+                    raise ValueError("Invalid evidence record")
+                message = Msg.from_dict(value)
+                metadata = message.metadata
+                if (
+                    isinstance(metadata, dict)
+                    and metadata.get("agent_observability_evidence_ref")
+                    == reference_id
+                ):
+                    if matched is not None or message.id != message_id:
+                        return total, None, True
+                    matched = redact_hidden_context_for_display(message)
+            if count != expected_count:
+                raise ValueError("Incomplete evidence batch")
+        return total, matched, False
+
     def _scan_evidence_occurrence(
         self,
         chat_id,
         reference_id,
         message_id,
         max_bytes,
+        *,
+        db_manifest=None,
     ):
         chat_dir = self.path_for(chat_id)
-        manifest = self._read_manifest(chat_dir / _MANIFEST_NAME)
+        manifest = (
+            db_manifest
+            if db_manifest is not None
+            else self._read_manifest(chat_dir / _MANIFEST_NAME)
+        )
         boundaries = self._visible_boundaries(manifest, chat_id)
         if len(boundaries) != len(manifest["boundaries"]) or len(
             {b.id for b in boundaries},
@@ -1896,33 +2164,17 @@ class ConversationArchiveStore:
         total = 0
         matched = None
         for boundary in boundaries:
-            path = chat_dir / f"{boundary.id}.jsonl"
-            with path.open("rb") as handle:
-                count = 0
-                while True:
-                    line = handle.readline(_MAX_EVIDENCE_SCAN_BYTES + 1)
-                    if not line:
-                        break
-                    total += len(line)
-                    if total > _MAX_EVIDENCE_SCAN_BYTES:
-                        raise ValueError("Evidence scan limit exceeded")
-                    digest.update(line)
-                    count += 1
-                    value = json.loads(line)
-                    if not isinstance(value, dict):
-                        raise ValueError("Invalid evidence record")
-                    message = Msg.from_dict(value)
-                    metadata = message.metadata
-                    if (
-                        isinstance(metadata, dict)
-                        and metadata.get("agent_observability_evidence_ref")
-                        == reference_id
-                    ):
-                        if matched is not None or message.id != message_id:
-                            return {"status": "unresolved", "message": None}
-                        matched = redact_hidden_context_for_display(message)
-                if count != boundary.archived_message_count:
-                    raise ValueError("Incomplete evidence batch")
+            total, matched, unresolved = self._scan_evidence_boundary(
+                chat_dir / f"{boundary.id}.jsonl",
+                boundary.archived_message_count,
+                reference_id,
+                message_id,
+                digest,
+                total,
+                matched,
+            )
+            if unresolved:
+                return {"status": "unresolved", "message": None}
         snapshot = digest.hexdigest()
         if matched is None:
             return {
@@ -1957,21 +2209,28 @@ class ConversationArchiveStore:
         limit: int,
     ) -> list[Msg]:
         """Search visible batches once, stopping when enough matches are found."""
+        canonical = self._validate_chat_id(chat_id)
+        db_manifest = await self._load_db_manifest(canonical)
         return await _durable_thread(
             self._find_messages,
-            chat_id,
+            canonical,
             matches,
             limit,
+            db_manifest,
         )
 
-    def _find_messages(self, chat_id, matches, limit):
+    def _find_messages(self, chat_id, matches, limit, db_manifest=None):
         chat_id = self._validate_chat_id(chat_id)
         chat_dir = self.path_for(chat_id)
         found = []
         with self._chat_lock(chat_id):
             if self._tombstone_path(chat_id).exists():
                 return found
-            manifest = self._read_manifest(chat_dir / _MANIFEST_NAME)
+            manifest = (
+                db_manifest
+                if db_manifest is not None
+                else self._read_manifest(chat_dir / _MANIFEST_NAME)
+            )
             for boundary in reversed(
                 self._visible_boundaries(manifest, chat_id),
             ):
@@ -2001,13 +2260,22 @@ class ConversationArchiveStore:
         limit: int = _MAX_PAGE_SIZE,
     ) -> ConversationArchivePage:
         """Read archived messages newest-first, returned in timeline order."""
-        return await _durable_thread(self._read_page, chat_id, before, limit)
+        canonical = self._validate_chat_id(chat_id)
+        db_manifest = await self._load_db_manifest(canonical)
+        return await _durable_thread(
+            self._read_page,
+            canonical,
+            before,
+            limit,
+            db_manifest,
+        )
 
     def _read_page(
         self,
         chat_id: str,
         before: str | None = None,
         limit: int = _MAX_PAGE_SIZE,
+        db_manifest: dict[str, list[dict[str, Any]]] | None = None,
     ) -> ConversationArchivePage:
         canonical_chat_id = self._validate_chat_id(chat_id)
         page_size = self._normalize_page_size(limit)
@@ -2015,7 +2283,11 @@ class ConversationArchiveStore:
         with self._chat_lock(canonical_chat_id):
             if self._tombstone_path(canonical_chat_id).exists():
                 return ConversationArchivePage([], [], False, None)
-            manifest = self._read_manifest(chat_dir / _MANIFEST_NAME)
+            manifest = (
+                db_manifest
+                if db_manifest is not None
+                else self._read_manifest(chat_dir / _MANIFEST_NAME)
+            )
             boundaries = self._visible_boundaries(manifest, canonical_chat_id)
             cursor = (
                 self._decode_cursor(
@@ -2058,23 +2330,28 @@ class ConversationArchiveStore:
 
     def needs_compaction_delete_lock(self, chat_id: str) -> bool:
         directory = self.path_for(chat_id) / "async-compaction-v1"
-        return (directory / "install-intent.json").is_file() or next(
-            (directory / "candidates").glob("*.json"),
-            None,
-        ) is not None
+        return (directory / "install-intent.json").is_file()
 
     async def delete_chat(self, chat_id: str) -> None:
-        """Delete only the validated chat's archive directory."""
+        """Delete only the validated chat's archive directory and DB metadata."""
         from ...app.conversation_storage.errors import ConflictError
+        from ...app.runner.async_compaction import invalidate_chat_compaction
         from ...app.runner.session import recover_archive_compaction
 
-        await recover_archive_compaction(self, chat_id)
+        canonical = self._validate_chat_id(chat_id)
+        invalidate_chat_compaction(canonical)
+        await recover_archive_compaction(self, canonical)
         try:
-            await _durable_thread(self._delete_chat, chat_id)
+            await _durable_thread(self._delete_chat, canonical)
         except ConflictError:
             # Installation may have started after the initial recovery check.
-            await recover_archive_compaction(self, chat_id)
-            await _durable_thread(self._delete_chat, chat_id)
+            await recover_archive_compaction(self, canonical)
+            await _durable_thread(self._delete_chat, canonical)
+        chunk_store = self._chunk_store()
+        if chunk_store is not None:
+            scope = self._chunk_scope()
+            await chunk_store.delete_chat_archived_turns(scope, canonical)
+            await chunk_store.delete_chat_boundaries(scope, canonical)
 
     def _delete_chat(self, chat_id: str) -> None:
         canonical_chat_id = self._validate_chat_id(chat_id)
@@ -2086,7 +2363,7 @@ class ConversationArchiveStore:
                 from ...app.conversation_storage.errors import ConflictError
 
                 raise ConflictError(
-                    "Recover Session compaction before deleting Chat"
+                    "Recover Session compaction before deleting Chat",
                 )
             self._atomic_write(self._tombstone_path(canonical_chat_id), "")
             if chat_dir.exists():
@@ -2506,81 +2783,6 @@ class ConversationArchiveStore:
             raise ValueError("Archive manifest segment is invalid")
         return value
 
-    @classmethod
-    def _write_index_segment(
-        cls,
-        chat_dir: Path,
-        entries: list[dict[str, Any]],
-        previous: dict[str, Any] | None,
-    ) -> dict[str, Any]:
-        directory = chat_dir / "chunk-index-v1"
-        directory.mkdir(parents=True, exist_ok=True)
-        payload = canonical_bytes(
-            {
-                "version": 1,
-                "entries": entries,
-                "prev": previous,
-            },
-        )
-        path = directory / f"{uuid.uuid4().hex}.json"
-        atomic_bytes(path, payload)
-        return {
-            "path": str(path.relative_to(chat_dir)),
-            "bytes": len(payload),
-            "sha256": hashlib.sha256(payload).hexdigest(),
-            "count": len(entries),
-        }
-
-    @classmethod
-    def _append_manifest_boundary(
-        cls,
-        chat_dir: Path,
-        storage: CheckpointStorageV2,
-        head: dict[str, Any],
-        boundary: dict[str, Any],
-    ) -> dict[str, Any]:
-        raw = storage.read_object(head["manifest"])
-        if "boundaries" in raw:
-            old = raw.get("boundaries")
-            if not isinstance(old, list):
-                raise ValueError(
-                    "Conversation archive manifest has invalid boundaries",
-                )
-            sealed = (
-                cls._write_index_segment(chat_dir, old, None) if old else None
-            )
-            header = {
-                "version": 2,
-                "count": len(old),
-                "active": [],
-                "sealed": sealed,
-            }
-        else:
-            header = dict(raw)
-        active = list(header.get("active") or [])
-        count = int(header.get("count") or 0) + 1
-        active.append(boundary)
-        if len(active) >= cls._MAX_INDEX_ENTRIES:
-            sealed = cls._write_index_segment(
-                chat_dir,
-                active,
-                header.get("sealed"),
-            )
-            header = {
-                "version": 2,
-                "count": count,
-                "active": [],
-                "sealed": sealed,
-            }
-        else:
-            header = {
-                "version": 2,
-                "count": count,
-                "active": active,
-                "sealed": header.get("sealed"),
-            }
-        return header
-
     @staticmethod
     def _visible_boundaries(
         manifest: dict[str, list[dict[str, Any]]],
@@ -2843,7 +3045,10 @@ class ConversationArchiveStore:
 
     @contextlib.contextmanager
     def _chat_lock(
-        self, canonical_chat_id: str, *, timeout: float | None = None
+        self,
+        canonical_chat_id: str,
+        *,
+        timeout: float | None = None,
     ):
         lock_path = self.chat_lock_path(canonical_chat_id)
         lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2855,13 +3060,14 @@ class ConversationArchiveStore:
                 while True:
                     try:
                         fcntl.flock(
-                            lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB
+                            lock_file.fileno(),
+                            fcntl.LOCK_EX | fcntl.LOCK_NB,
                         )
                         break
                     except BlockingIOError:
                         if monotonic() >= deadline:
                             raise TimeoutError(
-                                "Chat compaction lock is busy"
+                                "Chat compaction lock is busy",
                             ) from None
                         sleep(min(0.01, max(0.0, deadline - monotonic())))
             try:
@@ -3000,10 +3206,14 @@ def attach_conversation_archive(
     archive_store=None,
 ) -> Any:
     """Make a ReMe in-memory object archive compactions by chat record ID."""
-    if archive_store is not None:
+    if archive_store is not None and not isinstance(
+        archive_store,
+        ConversationArchiveStore,
+    ):
         archive_store.attach_memory(memory, chat_id)
         return memory
-    archive_store = ConversationArchiveStore(dialog_root)
+    if archive_store is None:
+        archive_store = ConversationArchiveStore(dialog_root)
     canonical_chat_id = archive_store._validate_chat_id(chat_id)
     if getattr(memory, "_chat_checkpoint_chat_id", None) == canonical_chat_id:
         return memory

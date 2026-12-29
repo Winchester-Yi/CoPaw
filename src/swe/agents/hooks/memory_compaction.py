@@ -93,7 +93,8 @@ class _BudgetCheckedSummaryModel:
         tokens = await self._counter.count(messages=messages)
         if kwargs.get("tools"):
             tokens += await self._counter.count(
-                messages=[], tools=kwargs["tools"],
+                messages=[],
+                tools=kwargs["tools"],
             )
         if tokens >= self.max_input_length:
             raise CompactionContextOverflow(
@@ -119,16 +120,6 @@ class MemoryCompactionHook:
         self.memory_manager = memory_manager
         self._precompaction_watermarks: dict[tuple[str, int], int] = {}
         self._precompaction_tasks: dict[tuple[str, int], asyncio.Task] = {}
-
-    @staticmethod
-    async def _calibrate_projected_tokens(agent, projected: int) -> int:
-        try:
-            from ..context_measurement import calibrated_context_tokens
-
-            calibrated = await calibrated_context_tokens(agent, projected)
-        except Exception:
-            return projected
-        return projected if calibrated is None else calibrated
 
     async def _apply_checkpoint_budget_stage(
         self,
@@ -417,12 +408,10 @@ class MemoryCompactionHook:
         token_counter: Any,
         messages: list[Msg],
         fixed_text: str,
-        tools: list[dict] | None = None,
     ) -> int:
-        """Count online messages, fixed prompt context and tool definitions."""
+        """Count online messages and fixed prompt context independently."""
         message_tokens = await token_counter.count(
             messages=[message.to_dict() for message in messages],
-            tools=tools or None,
         )
         fixed_text_tokens = await token_counter.count(
             messages=[],
@@ -540,12 +529,15 @@ class MemoryCompactionHook:
                 get_swe_token_counter(agent._agent_config),
                 running_config.max_input_length,
             )
-        compact_content = await self.memory_manager.compact_memory(
-            messages=messages_to_compact,
-            previous_summary=agent.memory.get_compressed_summary(),
-            _bound_chat_model=model,
-            _bound_formatter=agent.formatter,
-        )
+        from ..context_measurement import suppress_provider_usage
+
+        with suppress_provider_usage():
+            compact_content = await self.memory_manager.compact_memory(
+                messages=messages_to_compact,
+                previous_summary=agent.memory.get_compressed_summary(),
+                _bound_chat_model=model,
+                _bound_formatter=agent.formatter,
+            )
         if not compact_content:
             await self._print_status_message(
                 agent,
@@ -578,125 +570,193 @@ class MemoryCompactionHook:
         await memory.update_compressed_summary(compact_content)
         return boundary
 
+    @staticmethod
+    def _measured_context_tokens(agent: Any) -> int | None:
+        from ..context_measurement import get_measured_context_tokens
+
+        return get_measured_context_tokens(agent)
+
+    @staticmethod
+    def _clear_measured_context_tokens(agent: Any) -> None:
+        from ..context_measurement import clear_provider_usage_measurement
+
+        clear_provider_usage_measurement(agent)
+
     async def _run_async_compaction(
-        self, agent, running_config, counter, messages, binding,
+        self,
+        agent,
+        running_config,
+        counter,
+        messages,
+        binding,
     ) -> None:
         service, execution, store = binding
         memory = agent.memory
         chat_id = memory._chat_checkpoint_chat_id
-        schemas = agent.toolkit.get_json_schemas()
-        fixed = await counter.count(messages=[], text=agent.sys_prompt or "")
-        if schemas:
-            fixed += await counter.count(messages=[], tools=schemas)
-
-        async def measure(online, summary):
-            original = memory.get_compressed_summary() or ""
-            full = await memory.get_memory(prepend_summary=True)
-            live = await memory.get_memory(prepend_summary=False)
-            prefix = [msg.to_dict() for msg in full[:max(len(full) - len(live), 0)]]
-            if summary != original:
-                if original:
-                    if (
-                        not prefix or not isinstance(prefix[-1]["content"], str)
-                        or original not in prefix[-1]["content"]
-                    ):
-                        return running_config.max_input_length
-                    prefix[-1]["content"] = prefix[-1]["content"].replace(
-                        original, summary, 1,
-                    )
-                elif summary:
-                    prefix.append(Msg(
-                        "user", f"# Summary of previous conversation\n\n{summary}",
-                        "user",
-                    ).to_dict())
-            return fixed + await counter.count(
-                messages=[*prefix, *(msg.to_dict() for msg in online)],
-            )
-
-        async def remeasure():
-            return await measure(
-                await memory.get_memory(prepend_summary=False),
-                memory.get_compressed_summary() or "",
-            )
-
-        projected = await measure(messages, memory.get_compressed_summary() or "")
-        projected = await self._calibrate_projected_tokens(agent, projected)
+        measured = self._measured_context_tokens(agent)
+        if measured is None:
+            return
         decision = decide_context_budget(
-            projected, running_config.max_input_length, running_config.context_compact,
+            measured,
+            running_config.max_input_length,
+            running_config.context_compact,
         )
         if decision.stage == "normal":
             return
-        summary_tokens = await counter.count(
-            messages=[], text=memory.get_compressed_summary() or "",
-        )
         left = max(
-            running_config.memory_compact_threshold - fixed - summary_tokens,
+            running_config.memory_compact_threshold,
             running_config.memory_compact_reserve + 1,
         )
         prefix = await self._get_messages_to_compact(
-            messages, running_config, counter, left,
+            messages,
+            running_config,
+            counter,
+            left,
         )
         if not prefix:
-            prefix = messages[:max(len(messages) - MEMORY_COMPACT_KEEP_RECENT, 0)]
+            prefix = messages[
+                : max(len(messages) - MEMORY_COMPACT_KEEP_RECENT, 0)
+            ]
         while prefix and not check_valid_messages(prefix):
             prefix = prefix[:-1]
 
         if decision.stage == "emergency":
             finished = await self._install_checkpoint_stage(
-                agent, running_config, prefix, chat_id, decision, remeasure,
+                agent,
+                running_config,
+                prefix,
+                chat_id,
+                decision,
+                None,
             )
             if finished:
+                self._clear_measured_context_tokens(agent)
                 return
         else:
             try:
                 if decision.stage == "governance":
-                    await service.prewarm(agent, execution, store, chat_id, prefix, counter)
+                    await service.prewarm(
+                        agent,
+                        execution,
+                        store,
+                        chat_id,
+                        prefix,
+                        counter,
+                    )
                     return
                 installed = await service.install_ready(
-                    agent, execution, store, chat_id, len(prefix), messages,
-                    measure, projected, running_config.max_input_length,
+                    agent,
+                    execution,
+                    store,
+                    chat_id,
+                    len(prefix),
+                    messages,
                 )
             except CompactionRecoveryError:
                 raise
             except Exception as exc:
                 logger.info(
                     "Async compaction unavailable: chat=%s reason=%s",
-                    chat_id, type(exc).__name__,
+                    chat_id,
+                    type(exc).__name__,
                 )
                 if decision.stage == "governance":
                     return
                 installed = False
             if installed:
-                projected = await remeasure()
-                projected = await self._calibrate_projected_tokens(
-                    agent,
-                    projected,
-                )
-                if self._below_fallback_threshold(running_config, projected):
-                    return
-                summary_tokens = await counter.count(
-                    messages=[], text=memory.get_compressed_summary() or "",
-                )
-                left = max(
-                    running_config.memory_compact_threshold - fixed - summary_tokens,
-                    running_config.memory_compact_reserve + 1,
-                )
+                self._clear_measured_context_tokens(agent)
+                return
 
         try:
-            await self._run_legacy_compaction(
-                agent, memory, running_config, counter, left, projected,
+            compacted = await self._run_legacy_compaction(
+                agent,
+                memory,
+                running_config,
+                counter,
+                left,
+                measured,
+                fallback_prefix=prefix,
             )
+            if compacted:
+                self._clear_measured_context_tokens(agent)
         except CompactionRecoveryError:
             raise
         except Exception as exc:
             logger.warning(
                 "Synchronous compaction failed: chat=%s reason=%s",
-                chat_id, type(exc).__name__,
+                chat_id,
+                type(exc).__name__,
             )
-        if await remeasure() >= running_config.max_input_length:
-            raise CompactionContextOverflow(
-                "Conversation context still exceeds the selected model's input window",
-            )
+
+    async def _run_sync_compaction_flow(
+        self,
+        agent: ReActAgent,
+        running_config: Any,
+        token_counter: Any,
+        memory: Any,
+        messages: list[Msg],
+    ) -> None:
+        measured_tokens = self._measured_context_tokens(agent)
+        if measured_tokens is None:
+            return
+
+        left_compact_threshold = max(
+            running_config.memory_compact_threshold,
+            running_config.memory_compact_reserve + 1,
+        )
+        messages_to_compact = await self._get_messages_to_compact(
+            messages,
+            running_config,
+            token_counter,
+            left_compact_threshold,
+        )
+        candidate_messages = (
+            messages_to_compact
+            or messages[: max(len(messages) - MEMORY_COMPACT_KEEP_RECENT, 0)]
+        )
+        while candidate_messages and not check_valid_messages(
+            candidate_messages,
+        ):
+            # Preserve the oldest complete interaction prefix; never split
+            # a tool_use/tool_result transaction at the candidate edge.
+            candidate_messages = candidate_messages[:-1]
+
+        budget_context = self._checkpoint_budget_context(
+            agent,
+            running_config,
+            measured_tokens,
+        )
+        if await self._apply_checkpoint_budget_stage(
+            agent,
+            running_config,
+            candidate_messages,
+            measured_tokens,
+            None,
+        ):
+            if budget_context is not None and budget_context[2].stage in (
+                "active",
+                "emergency",
+            ):
+                self._clear_measured_context_tokens(agent)
+            return
+        if budget_context is not None and budget_context[2].stage not in (
+            "active",
+            "emergency",
+        ):
+            return
+        compacted = await self._run_legacy_compaction(
+            agent,
+            memory,
+            running_config,
+            token_counter,
+            left_compact_threshold,
+            measured_tokens,
+            fallback_prefix=(
+                candidate_messages if budget_context is not None else None
+            ),
+        )
+        if compacted:
+            self._clear_measured_context_tokens(agent)
 
     async def __call__(
         self,
@@ -705,20 +765,8 @@ class MemoryCompactionHook:
     ) -> dict[str, Any] | None:
         """Pre-reasoning hook to check and compact memory if needed.
 
-        This hook extracts system prompt messages and recent messages,
-        builds an estimated full context prompt, and triggers compaction
-        when the total estimated token count exceeds the threshold.
-
-        Memory structure:
-            [System Prompt (preserved)] + [Compactable (counted)] +
-            [Recent (preserved)]
-
-        Args:
-            agent: The agent instance
-            kwargs: Input arguments to the _reasoning method
-
-        Returns:
-            None (hook doesn't modify kwargs)
+        Uses provider-reported model usage (no local occupancy estimation) to
+        classify context budget stages and trigger prewarm or compaction.
         """
         try:
             # Get hot-reloaded agent config
@@ -736,25 +784,6 @@ class MemoryCompactionHook:
                 )
             token_counter = get_swe_token_counter(agent_config)
             memory = agent.memory
-
-            binding = getattr(agent, "_async_compaction_binding", None)
-            if binding and running_config.context_compact.async_compaction_enabled:
-                messages = await memory.get_memory(prepend_summary=False)
-                await self._compact_tool_results_if_enabled(messages, running_config)
-                if running_config.context_compact.context_compact_enabled:
-                    await self._run_async_compaction(
-                        agent, running_config, token_counter, messages, binding,
-                    )
-                return None
-
-            left_compact_threshold = await self._get_left_compact_threshold(
-                agent,
-                running_config,
-                token_counter,
-            )
-            if left_compact_threshold is None:
-                return None
-
             messages = await memory.get_memory(prepend_summary=False)
             await self._compact_tool_results_if_enabled(
                 messages,
@@ -763,75 +792,34 @@ class MemoryCompactionHook:
             if not running_config.context_compact.context_compact_enabled:
                 return None
 
-            messages_to_compact = await self._get_messages_to_compact(
-                messages,
-                running_config,
-                token_counter,
-                left_compact_threshold,
-            )
-            candidate_messages = (
-                messages_to_compact
-                or messages[
-                    : max(len(messages) - MEMORY_COMPACT_KEEP_RECENT, 0)
-                ]
-            )
-            while candidate_messages and not check_valid_messages(
-                candidate_messages,
+            binding = getattr(agent, "_async_compaction_binding", None)
+            if (
+                binding
+                and running_config.context_compact.async_compaction_enabled
             ):
-                # Preserve the oldest complete interaction prefix; never split
-                # a tool_use/tool_result transaction at the candidate edge.
-                candidate_messages = candidate_messages[:-1]
-
-            projected_tokens = await self._count_projected_tokens(
-                token_counter,
-                messages,
-                (agent.sys_prompt or "")
-                + (memory.get_compressed_summary() or ""),
-                agent.toolkit.get_json_schemas(),
-            )
-            projected_tokens = await self._calibrate_projected_tokens(
-                agent,
-                projected_tokens,
-            )
-
-            async def remeasure_projected_tokens() -> int:
-                nonlocal projected_tokens
-                refreshed_messages = await memory.get_memory(
-                    prepend_summary=False,
-                )
-                projected_tokens = await self._count_projected_tokens(
-                    token_counter,
-                    refreshed_messages,
-                    (agent.sys_prompt or "")
-                    + (memory.get_compressed_summary() or ""),
-                    agent.toolkit.get_json_schemas(),
-                )
-                projected_tokens = await self._calibrate_projected_tokens(
+                await self._run_async_compaction(
                     agent,
-                    projected_tokens,
+                    running_config,
+                    token_counter,
+                    messages,
+                    binding,
                 )
-                return projected_tokens
-
-            if await self._apply_checkpoint_budget_stage(
-                agent,
-                running_config,
-                candidate_messages,
-                projected_tokens,
-                remeasure_projected_tokens,
-            ):
                 return None
-            await self._run_legacy_compaction(
+
+            await self._run_sync_compaction_flow(
                 agent,
-                memory,
                 running_config,
                 token_counter,
-                left_compact_threshold,
-                projected_tokens,
+                memory,
+                messages,
             )
 
         except Exception as e:
             if getattr(agent, "_async_compaction_binding", None):
-                if isinstance(e, (CompactionContextOverflow, CompactionRecoveryError)):
+                if isinstance(
+                    e,
+                    (CompactionContextOverflow, CompactionRecoveryError),
+                ):
                     raise
             logger.exception(
                 "Failed to compact memory in pre_reasoning hook: %s",
@@ -849,7 +837,9 @@ class MemoryCompactionHook:
         token_counter: Any,
         left_compact_threshold: int,
         projected_tokens: int,
-    ) -> None:
+        *,
+        fallback_prefix: list[Msg] | None = None,
+    ) -> bool:
         # The checkpoint stage can change online memory. Recompute the legacy
         # candidate from that current snapshot rather than using a stale prefix.
         messages = await memory.get_memory(prepend_summary=False)
@@ -859,8 +849,10 @@ class MemoryCompactionHook:
             token_counter,
             left_compact_threshold,
         )
+        if not messages_to_compact and fallback_prefix:
+            messages_to_compact = list(fallback_prefix)
         if not messages_to_compact:
-            return
+            return False
 
         self._add_summary_task_if_enabled(
             agent,
@@ -886,7 +878,7 @@ class MemoryCompactionHook:
                         has_error=True,
                         metrics={"context_before_tokens": projected_tokens},
                     )
-                return
+                return False
 
             boundary = await self._persist_compaction_result(
                 memory,
@@ -912,10 +904,11 @@ class MemoryCompactionHook:
                     "conversation_compaction_boundary": boundary.to_dict(),
                 },
             )
+        return True
 
     @staticmethod
     async def _archive_turn_states(agent, boundary, messages) -> None:
-        """Move archived schema-v2 turn states into this boundary's sidecar."""
+        """Move archived schema-v2 turn states into sidecar and MySQL index."""
         if getattr(boundary, "epoch", None) is None:
             return
         execution = getattr(
@@ -923,11 +916,15 @@ class MemoryCompactionHook:
             "_compaction_session_execution",
             None,
         )
-        if execution is None or getattr(
-            execution,
-            "schema_version",
-            None,
-        ) != 2:
+        if (
+            execution is None
+            or getattr(
+                execution,
+                "schema_version",
+                None,
+            )
+            != 2
+        ):
             return
         state = getattr(execution, "state", None)
         if not isinstance(state, dict):
@@ -945,14 +942,13 @@ class MemoryCompactionHook:
             write_turn_chunk,
         )
 
-        turn_ids = archiveable_turn_ids(
-            turn_states,
-            {
-                getattr(message, "id", None)
-                for message in messages
-                if getattr(message, "id", None)
-            },
-        )
+        archived_ids: set[str] = {
+            msg_id
+            for message in messages
+            if isinstance((msg_id := getattr(message, "id", None)), str)
+            and msg_id
+        }
+        turn_ids = archiveable_turn_ids(turn_states, archived_ids)
         if not turn_ids:
             return
         moved = {turn_id: turn_states[turn_id] for turn_id in turn_ids}
@@ -963,6 +959,16 @@ class MemoryCompactionHook:
             boundary.id,
             moved,
         )
+        chunk_store = (
+            store._chunk_store() if hasattr(store, "_chunk_store") else None
+        )
+        if chunk_store is not None:
+            await chunk_store.upsert_archived_turns(
+                store._chunk_scope(),
+                chat_id,
+                boundary.id,
+                moved,
+            )
         for turn_id in turn_ids:
             turn_states.pop(turn_id, None)
         execution.mark_state_dirty()

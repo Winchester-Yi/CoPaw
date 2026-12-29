@@ -149,42 +149,6 @@ def test_same_id_rewrite_does_not_publish(archived_session):
     assert storage.head()["applied_event_sequence"] == 0
 
 
-class _Jobs:
-    """Replace the MySQL boundary while exercising the real file protocol."""
-
-    def __init__(self):
-        self.row = None
-        self.claims = 0
-        self.lookups = 0
-
-    async def claim(self, scope, prefix, model, owner):
-        self.claims += 1
-        if self.row:
-            return None
-        self.row = {
-            "base_revision": prefix.revision,
-            "base_sequence": prefix.base_sequence,
-            "job_id": "job",
-            "model": model,
-            "state": "running",
-        }
-        return "job"
-
-    async def ready(self, _scope):
-        self.lookups += 1
-        if self.row and self.row["state"] == "ready":
-            return self.row.copy()
-        return None
-
-    async def publish(self, scope, job, owner, candidate_id, usage):
-        self.row.update(state="ready", candidate_id=candidate_id)
-        return True
-
-    async def finish(self, scope, job, original_state, state):
-        if self.row["state"] == original_state:
-            self.row["state"] = state
-
-
 @pytest.mark.asyncio
 async def test_prewarm_then_install_on_different_model(
     archived_session,
@@ -197,8 +161,7 @@ async def test_prewarm_then_install_on_different_model(
     from swe.config.context import tenant_context
 
     path, store, storage, messages, _, candidate = archived_session
-    jobs = _Jobs()
-    service = async_compaction.AsyncCompaction(jobs)
+    service = async_compaction.AsyncCompaction()
     release = asyncio.Event()
     calls = []
 
@@ -221,12 +184,6 @@ async def test_prewarm_then_install_on_different_model(
         _resolved_model_provider=SimpleNamespace(id="provider"),
         memory=memory,
     )
-    measurements = []
-    predicted = 1100
-
-    async def measure(suffix, summary):
-        measurements.append(([m.id for m in suffix], summary))
-        return predicted
 
     with tenant_context(tenant_id="default"):
         async with SessionExecution(str(path)) as execution:
@@ -238,39 +195,26 @@ async def test_prewarm_then_install_on_different_model(
                 online[:2],
                 None,
             )
-            assert not await service.install_ready(
+            # Duplicate prewarm on same version is ignored.
+            await service.prewarm(
                 agent,
                 execution,
                 store,
                 CHAT,
-                2,
-                online,
-                measure,
-                850,
-                1000,
+                online[:2],
+                None,
             )
-            assert jobs.lookups == 1
-            assert not measurements
+            assert len(service.tasks) == 1
 
         release.set()
         await asyncio.gather(*service.tasks)
-        assert jobs.row["state"] == "ready"
+        # Candidate lives strictly in process memory, never written to NAS.
+        assert not (
+            store.path_for(CHAT) / "async-compaction-v1" / "candidates"
+        ).exists()
 
         agent._resolved_model_slot["model"] = "small"
         async with SessionExecution(str(path)) as execution:
-            assert not await service.install_ready(
-                agent,
-                execution,
-                store,
-                CHAT,
-                2,
-                online,
-                measure,
-                850,
-                1000,
-            )
-            assert jobs.row["state"] == "ready"
-            predicted = 640
             assert await service.install_ready(
                 agent,
                 execution,
@@ -278,20 +222,74 @@ async def test_prewarm_then_install_on_different_model(
                 CHAT,
                 2,
                 online,
-                measure,
-                850,
-                1000,
+            )
+            # Second install on same slot returns False (slot consumed).
+            assert not await service.install_ready(
+                agent,
+                execution,
+                store,
+                CHAT,
+                2,
+                online,
             )
         await service.close()
 
     assert calls == ["large"]
-    assert jobs.claims == 1
-    assert jobs.lookups == 3
     assert storage.head()["applied_event_sequence"] == 2
     assert [m.id for m, _ in memory.content] == [online[2].id]
-    assert measurements[-1][0] == [online[2].id]
     assert "prior summary" in memory._compressed_summary
-    assert jobs.row["state"] == "consumed"
+
+
+@pytest.mark.asyncio
+async def test_install_ready_cancels_in_flight_prewarm_on_fallback(
+    archived_session,
+    monkeypatch,
+):
+    import asyncio
+    from types import SimpleNamespace
+
+    from swe.app.runner import async_compaction
+    from swe.config.context import tenant_context
+
+    path, store, _, messages, _, candidate = archived_session
+    service = async_compaction.AsyncCompaction()
+    gate = asyncio.Event()
+
+    async def summarize(*_args):
+        await gate.wait()
+        return candidate, (10, 5)
+
+    monkeypatch.setattr(async_compaction, "_summarize", summarize)
+    online = [Msg.from_dict(item) for item in messages]
+    memory = SimpleNamespace(
+        _chat_checkpoint_epoch=1,
+        _compressed_summary="prior summary",
+        content=[(message, []) for message in online],
+    )
+    memory.get_compressed_summary = lambda: memory._compressed_summary
+    agent = SimpleNamespace(
+        agent_id="agent",
+        _resolved_model_slot={"model": "large", "provider_id": "provider"},
+        _resolved_model_provider=SimpleNamespace(id="provider"),
+        memory=memory,
+    )
+
+    with tenant_context(tenant_id="default"):
+        async with SessionExecution(str(path)) as execution:
+            await service.prewarm(agent, execution, store, CHAT, online[:2])
+            running_tasks = tuple(service.tasks)
+            assert len(running_tasks) == 1
+            assert not await service.install_ready(
+                agent,
+                execution,
+                store,
+                CHAT,
+                2,
+                online,
+            )
+            await asyncio.gather(*running_tasks, return_exceptions=True)
+            assert running_tasks[0].cancelled()
+        await service.close()
 
 
 def test_async_compaction_disabled_by_default():
@@ -465,7 +463,7 @@ async def test_runner_binding_requires_opt_in_and_unshared_session(
     runtime = SimpleNamespace(chat=chat, skip_history=False, agent=agent)
     manager = SimpleNamespace(list_chats=AsyncMock(return_value=[chat]))
     owner = SimpleNamespace(_chat_manager=manager)
-    service = async_compaction.AsyncCompaction(_Jobs())
+    service = async_compaction.AsyncCompaction()
     monkeypatch.setattr(async_compaction, "_service", service)
     request = SimpleNamespace(execution_origin=None)
     async with SessionExecution(str(path)) as execution:

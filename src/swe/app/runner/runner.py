@@ -3403,6 +3403,12 @@ class AgentRunner(Runner):
             chat_manager: ChatManager instance
         """
         self._chat_manager = chat_manager
+        if isinstance(getattr(self, "session", None), SafeJSONSession):
+            self.session.archive_scope = getattr(
+                getattr(chat_manager, "archive_store", None),
+                "workspace_scope",
+                None,
+            )
 
     def set_workspace(self, workspace):
         """Set workspace for control command handlers.
@@ -7381,14 +7387,10 @@ class AgentRunner(Runner):
                 ),
             )
 
-        def _merge(existing_state: dict[str, Any]) -> dict[str, Any]:
-            existing_count = None
-            if chunk_path is not None:
-                from .cron_history_chunks import total_content_count
-
-                existing_count = total_content_count(
-                    chunk_path, existing_state
-                )
+        def _merge(
+            existing_state: dict[str, Any],
+            existing_count: int | None = None,
+        ) -> dict[str, Any]:
             (
                 merged_state,
                 existing_content,
@@ -7412,51 +7414,85 @@ class AgentRunner(Runner):
             merge_stats["should_commit"] = should_commit
             return merged_state
 
-        committed = bool(merge_stats.get("should_commit", True))
+        from .session import _await_durable_worker
+        from .cron_history_chunks import (
+            hydrate_cron_state_async,
+            persist_saved_cron_content_async,
+            recover_pending_cron_commit,
+            total_content_count_async,
+        )
+        from ..conversation_storage.chunk_metadata_store import (
+            get_chunk_metadata_store,
+        )
+
+        use_db_chunks = (
+            chunk_path is not None and get_chunk_metadata_store() is not None
+        )
+
+        if use_db_chunks and session_execution is None:
+            async with self.session.execution(
+                storage_session_id,
+                user_id=storage_user_id,
+            ) as execution:
+                return await self._save_cron_session_state(
+                    agent,
+                    session_id,
+                    user_id,
+                    hook_overlay,
+                    session_execution=execution,
+                )
+
+        archive_scope = getattr(self.session, "archive_scope", None)
+
         if session_execution is not None:
             previous_state = session_execution.state
+            existing_count = None
             if chunk_path is not None:
-                from ...runtime_workers import run_runtime_state_work
-                from .cron_history_chunks import hydrate_cron_state
-
-                previous_state = await run_runtime_state_work(
-                    hydrate_cron_state,
+                existing_count = await total_content_count_async(
                     chunk_path,
                     previous_state,
+                    scope=archive_scope,
                 )
-            merged_state = _merge(previous_state)
+                previous_state = await hydrate_cron_state_async(
+                    chunk_path,
+                    previous_state,
+                    scope=archive_scope,
+                )
+            merged_state = _merge(previous_state, existing_count)
             committed = bool(merge_stats.get("should_commit", True))
             if committed:
-                if chunk_path is not None:
-                    from ...runtime_workers import run_runtime_state_work
-                    from .cron_history_chunks import persist_saved_cron_content
-
-                    merged_state = await run_runtime_state_work(
-                        persist_saved_cron_content,
+                if use_db_chunks and chunk_path is not None:
+                    merged_state = await persist_saved_cron_content_async(
                         chunk_path,
                         previous_state,
                         merged_state,
+                        scope=archive_scope,
+                        journal=True,
                     )
                 await session_execution.commit_state(merged_state)
+                if use_db_chunks and chunk_path is not None:
+                    await _await_durable_worker(
+                        recover_pending_cron_commit(
+                            chunk_path,
+                            scope=archive_scope,
+                        ),
+                    )
         else:
             existing_state = await self.session.get_session_state_dict(
                 session_id=storage_session_id,
                 user_id=storage_user_id,
                 allow_not_exist=True,
             )
-            merged_state = _merge(existing_state)
+            existing_count = None
+            if chunk_path is not None:
+                existing_count = await total_content_count_async(
+                    chunk_path,
+                    existing_state,
+                    scope=archive_scope,
+                )
+            merged_state = _merge(existing_state, existing_count)
             committed = bool(merge_stats.get("should_commit", True))
             if committed:
-                if chunk_path is not None:
-                    from ...runtime_workers import run_runtime_state_work
-                    from .cron_history_chunks import persist_saved_cron_content
-
-                    merged_state = await run_runtime_state_work(
-                        persist_saved_cron_content,
-                        chunk_path,
-                        existing_state,
-                        merged_state,
-                    )
                 await self.session.save_merged_state(
                     session_id=storage_session_id,
                     user_id=storage_user_id,
@@ -7572,8 +7608,21 @@ class AgentRunner(Runner):
                     )
                 )
             state_modules["agent"] = current_agent_state
+            memory_state = (
+                current_agent_state.get("memory")
+                if isinstance(current_agent_state, dict)
+                else None
+            )
+            memory_empty = (
+                isinstance(memory_state, dict)
+                and not memory_state.get("content")
+                and not memory_state.get("_compressed_summary")
+            )
             if context_usage_snapshot is not None:
                 state_modules[CONTEXT_USAGE_STATE_KEY] = context_usage_snapshot
+                state_modules.pop(CONTEXT_USAGE_INVALID_STATE_KEY, None)
+            elif memory_empty:
+                state_modules.pop(CONTEXT_USAGE_STATE_KEY, None)
                 state_modules.pop(CONTEXT_USAGE_INVALID_STATE_KEY, None)
             elif context_usage_capture_failed:
                 if isinstance(
@@ -7969,6 +8018,11 @@ class AgentRunner(Runner):
             / "sessions",
         )
         self.session = SafeJSONSession(save_dir=session_dir)
+        self.session.archive_scope = getattr(
+            getattr(self._chat_manager, "archive_store", None),
+            "workspace_scope",
+            None,
+        )
 
     async def shutdown_handler(self, *args, **kwargs):
         """

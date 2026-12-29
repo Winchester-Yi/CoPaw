@@ -1053,7 +1053,7 @@ async def _build_chat_history(
         status = turn_status.value if turn_status is not None else "idle"
     task_messages = _task_session_messages_from_state(state)
     model_call_failed_messages = _model_call_failed_messages_from_state(state)
-    archive = await _archive_metadata(workspace, chat_spec.id)
+    archive = await _storage_call(_archive_metadata, workspace, chat_spec.id)
     if not state:
         return ChatHistory(
             chat=chat_spec,
@@ -1119,6 +1119,13 @@ async def _storage_call(
 
 
 def _archive_store(workspace) -> ConversationArchiveStore | None:
+    store = getattr(
+        getattr(workspace, "chat_manager", None),
+        "archive_store",
+        None,
+    )
+    if isinstance(store, ConversationArchiveStore):
+        return store
     workspace_dir = getattr(workspace, "workspace_dir", None)
     if workspace_dir is None:
         return None
@@ -1831,7 +1838,13 @@ async def get_chat_history_page(
         )
     _authorize_chat(request, chat_spec, workspace)
     try:
-        return await _archive_page(workspace, chat_spec.id, before, limit)
+        return await _storage_call(
+            _archive_page,
+            workspace,
+            chat_spec.id,
+            before,
+            limit,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

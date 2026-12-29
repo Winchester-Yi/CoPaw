@@ -92,6 +92,10 @@ class ChatManager:
             f"ChatManager created with repo path: {repo_path}",
         )
 
+    @property
+    def archive_store(self) -> ConversationArchiveStore | None:
+        return self._archive_store
+
     async def compare_and_set_expert_binding(
         self,
         chat_id: str,
@@ -547,6 +551,7 @@ class ChatManager:
         expected_chats=None,
     ) -> bool:
         """Delete Chat metadata and archive under the matching Session locks."""
+        deleted = False
         async with AsyncExitStack() as locks:
             if isinstance(self._archive_store, ConversationArchiveStore):
                 from .session import _session_write_scope, session_filename
@@ -560,7 +565,7 @@ class ChatManager:
                         for chat_id in dict.fromkeys(chat_ids)
                         if _is_valid_chat_id(chat_id)
                         and self._archive_store.needs_compaction_delete_lock(
-                            chat_id
+                            chat_id,
                         )
                     ]
                     if expected_chats is not None:
@@ -572,7 +577,7 @@ class ChatManager:
                             for chat in chats
                         ):
                             raise ConflictError(
-                                "Chat changed since authorization"
+                                "Chat changed since authorization",
                             )
                     paths = {
                         sessions
@@ -599,10 +604,11 @@ class ChatManager:
                                 raise ConflictError(
                                     "Chat is busy. Retry deletion after the current request finishes.",
                                 ) from exc
-            return await self._delete_chats_locked(
+            deleted = await self._delete_chats_locked(
                 chat_ids,
                 expected_chats=expected_chats,
             )
+        return deleted
 
     async def _delete_chats_locked(self, chat_ids, *, expected_chats):
         async with self._lock:

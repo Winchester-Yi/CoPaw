@@ -405,6 +405,12 @@ async def test_automatic_compaction_emits_only_one_boundary_event(
         formatter=object(),
         print=AsyncMock(),
         _request_context={"chat_id": _chat_id()},
+        _provider_usage_measurement={
+            "prompt_tokens": 6,
+            "completion_tokens": 0,
+            "total_tokens": 6,
+            "context_tokens": 6,
+        },
     )
 
     sink = StringIO()
